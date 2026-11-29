@@ -1,23 +1,54 @@
-"""Grafo del supervisor (LangGraph)."""
+"""Grafo del Agente Principal / Coordinador de la Productora de Eventos (Router + Worker ReAct + Delegación A2A).
+
+Cumple con la Base Obligatoria y Ampliaciones de la Pauta Final Curso 2:
+1. Agente principal: enrutamiento y ejecución (Router + Worker ReAct en el mismo agente):
+   - Enrutamiento: activa rutas distintas según la solicitud (`worker_react`, `agente_remoto`, `pedir_datos`, `bloquear_accion`, `sin_agente`).
+   - Ciclo ReAct explícito: en el flujo `worker_react`, el agente principal decide usar herramientas propias
+     (`consultar_salones_y_aforos`, `cotizar_y_reservar_evento`, `consultar_reglamento_rag_documental`,
+     `consultar_compatibilidad_graphrag`, `consultar_reservas_guardadas_sqlite`), recibe el resultado y
+     evalúa la condición de parada explícita (`sin más tool_calls` o `iteraciones >= MAX_ITERACIONES_REACT`).
+2. Delegación mediante A2A: en el flujo `agente_remoto`, encarga tareas a `Agente pastelero` (Banquetería/Postres/Bebidas),
+   `Agente de música ochentera` (DJ/Música multigénero) y/o `Agente de Eventos`, mostrando el encargo, la respuesta y su integración.
+3. Seguridad: bloqueo de acciones no autorizadas (aforo > 200, anular reservas sin código AUT-PROD-2026, prompt injection),
+   enmascarado de PII y Kill Switch.
+4. Memoria persistente y Trazas de Auditoría en SQLite.
+"""
 
 from __future__ import annotations
 
 import os
 import re
+import time
 import uuid
 from typing import Literal
 
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from pydantic import BaseModel, Field, create_model
 
+from src.agente_eventos.graph import _verificar_bloqueo_seguridad_eventos
+from src.agente_eventos.prompts import SYSTEM_PROMPT as PROMPT_WORKER_EVENTOS
+from src.agente_eventos.tools import (
+    consultar_compatibilidad_graphrag,
+    consultar_reglamento_rag_documental,
+    consultar_reservas_guardadas_sqlite,
+    consultar_salones_y_aforos,
+    cotizar_y_reservar_evento,
+)
+from src.comun.base_datos import (
+    guardar_memoria_sesion,
+    obtener_memoria_sesion,
+    registrar_traza,
+    verificar_kill_switch,
+)
 from src.comun.llm import (
     crear_modelo_chat,
     ejecutar_con_respaldo,
     obtener_lista_modelos,
 )
+from src.comun.pii import analizar_y_enmascarar_pii
 
 from . import catalogo
 from .cliente import preguntar
@@ -31,23 +62,39 @@ CLAVE_API = (
     or "pendiente-de-configurar"
 )
 
+# Condición de parada explícita para el ciclo ReAct del Agente Principal
+MAX_ITERACIONES_REACT = 4
+
+_HERRAMIENTAS_WORKER = {
+    "consultar_salones_y_aforos": consultar_salones_y_aforos,
+    "cotizar_y_reservar_evento": cotizar_y_reservar_evento,
+    "consultar_reglamento_rag_documental": consultar_reglamento_rag_documental,
+    "consultar_compatibilidad_graphrag": consultar_compatibilidad_graphrag,
+    "consultar_reservas_guardadas_sqlite": consultar_reservas_guardadas_sqlite,
+}
+
 
 class SubconsultaAgente(BaseModel):
-    agente: str = Field(description="Nombre exacto del agente en el catálogo.")
+    agente: str = Field(description="Nombre exacto del agente especialista en el catálogo A2A.")
     consulta: str = Field(
-        description="Pregunta o instrucción específica para este agente, conservando todos los números, unidades y condiciones del usuario."
+        description="Encargo específico para este agente especialista, conservando todos los números, unidades y condiciones del usuario."
     )
 
 
 class Estado(MessagesState):
     context_id: str
+    flujo_seleccionado: str
     agente: str
     agentes_elegidos: list[dict[str, str]]
     motivo: str
     faltan_datos: bool
+    bloqueado_seguridad: bool
+    mensaje_bloqueo: str
     es_saludo: bool
     pregunta_aclaracion: str
     aportes: list[dict[str, str]]
+    pasos_react: list[dict[str, str]]
+    condicion_parada_react: str
 
 
 def _extraer_texto_contenido(contenido: object) -> str:
@@ -76,18 +123,26 @@ def _texto_usuario(state: Estado) -> str:
 
 
 def _historial_reciente(state: Estado) -> str:
-    """Extrae un resumen breve de los mensajes previos para dar contexto en turnos seguidos."""
+    """Extrae un resumen breve de los mensajes en RAM y de la Memoria Persistente en SQLite."""
+    partes: list[str] = []
+    context_id = state.get("context_id") or ""
+    if context_id:
+        mem_sqlite = obtener_memoria_sesion(context_id)
+        if mem_sqlite and mem_sqlite.get("historial"):
+            ultimos_db = mem_sqlite["historial"][-3:]
+            for turno in ultimos_db:
+                partes.append(f"Usuario (SQLite): {turno.get('usuario', '')[:180]}")
+                partes.append(f"Asistente (SQLite): {turno.get('asistente', '')[:180]}")
+
     mensajes = state.get("messages", [])
-    if len(mensajes) <= 1:
-        return ""
-    previos = mensajes[:-1][-4:]
-    lineas = []
-    for m in previos:
-        rol = "Usuario" if getattr(m, "type", None) == "human" else "Asistente"
-        texto = getattr(m, "content", "")
-        if isinstance(texto, str) and texto.strip():
-            lineas.append(f"{rol}: {texto.strip()[:200]}")
-    return "\n".join(lineas)
+    if len(mensajes) > 1:
+        previos = mensajes[:-1][-4:]
+        for m in previos:
+            rol = "Usuario" if getattr(m, "type", None) == "human" else "Asistente"
+            texto = getattr(m, "content", "")
+            if isinstance(texto, str) and texto.strip():
+                partes.append(f"{rol}: {texto.strip()[:200]}")
+    return "\n".join(partes[-6:])
 
 
 def _es_saludo_o_ayuda(texto: str) -> bool:
@@ -123,36 +178,83 @@ def _es_saludo_o_ayuda(texto: str) -> bool:
         return True
     palabras = t.split()
     if len(palabras) <= 4 and any(p in ("hola", "buenos", "buenas", "saludos") for p in palabras):
-        # Verificar que no venga acompañado ya de una pregunta de dominio
-        palabras_dominio = ("receta", "brownie", "torta", "cancion", "musica", "madonna", "innovacion", "scamper", "ideacion", "porciones")
+        palabras_dominio = (
+            "receta", "brownie", "torta", "cancion", "musica", "madonna", "evento",
+            "salon", "salón", "gala", "matrimonio", "banqueteria", "porciones", "invitados",
+            "cancelacion", "descorche", "aforo", "cotizar", "reservar",
+        )
         if not any(d in t for d in palabras_dominio):
             return True
     return False
 
 
 def _detectar_datos_faltantes(texto: str) -> str | None:
-    """Verifica de forma determinística si el usuario pide escalar una receta sin indicar porciones."""
+    """Verifica de forma determinística si el usuario pide escalar una receta o cotizar un salón sin indicar personas/porciones."""
     t = (texto or "").lower()
+    tiene_numero = bool(re.search(r"\b\d+\b", t))
+
     pide_escalar = any(
         palabra in t
-        for palabra in ("escala", "escalar", "ajusta", "ajustar", "multiplica", "porciones", "personas")
+        for palabra in ("escala", "escalar", "ajusta", "ajustar", "multiplica", "porciones")
     )
-    tiene_numero = bool(re.search(r"\b\d+\b", t))
     if ("escala" in t or "escalar" in t or "para cuántas porciones" in t) and not tiene_numero:
         return (
             "Para escalar o calcular la receta con exactitud, necesito un dato faltante: "
-            "¿para cuántas porciones o personas deseas preparar el postre?"
+            "¿para cuántas porciones o personas deseas preparar el postre o menú?"
         )
     if pide_escalar and ("porciones" in t or "personas" in t) and not tiene_numero:
         return (
             "Por favor indícame la cantidad exacta de porciones o personas para poder "
             "calcular las cantidades e ingredientes sin alterar las proporciones."
         )
+
+    pide_cotizar_evento = any(
+        frase in t
+        for frase in ("cotiza el salon", "cotiza el salón", "cotizar evento", "reservar salon", "reservar salón", "presupuesto para un evento")
+    )
+    if pide_cotizar_evento and not tiene_numero:
+        return (
+            "Para calcular el presupuesto del evento, guardias OS-10, garzones y verificar el aforo legal del salón, "
+            "necesito un dato faltante: ¿para cuántos invitados o personas será el evento?"
+        )
     return None
 
 
+def _es_flujo_worker_react_propio(texto: str) -> bool:
+    """Determina si la solicitud activa el flujo Worker ReAct propio del Agente Principal (Salones, Presupuesto, RAG, GraphRAG, Reservas) sin requerir recetas ni playlists."""
+    t = (texto or "").lower()
+    habla_de_logistica_o_rag = any(
+        p in t
+        for p in (
+            "salon", "salón", "salones", "aforo", "guardia", "garzon", "garzón",
+            "cancelacion", "cancelación", "descorche", "politica", "política", "reglamento",
+            "contrato", "abono", "transferencia", "cuenta corriente", "graphrag", "grafo",
+            "compatibilidad", "cotiza", "cotizar", "reserva", "reservar", "presupuesto",
+            "sqlite", "memoria", "gala corporativa", "terraza jardin", "gran imperial", "club lounge",
+        )
+    )
+    habla_de_pasteleria_especifica = any(
+        p in t
+        for p in (
+            "brownie", "pie de limon", "pie de limón", "tiramisu", "tiramisú", "cupcake",
+            "alfajor", "galleta", "merengue", "mousse", "volcan", "volcán", "trufa",
+            "sustituto", "receta de", "escala la receta", "escalar la receta", "mocktail",
+            "finger food", "thecocktaildb", "themealdb",
+        )
+    )
+    habla_de_musica_especifica = any(
+        p in t
+        for p in (
+            "cancion", "canción", "canciones", "madonna", "michael jackson", "depeche mode",
+            "synth-pop", "new wave", "rock en español", "soda stereo", "prisioneros",
+            "bruno mars", "luis miguel", "marc anthony", "playlist", "itunes", "deezer",
+        )
+    )
+    return habla_de_logistica_o_rag and not habla_de_pasteleria_especifica and not habla_de_musica_especifica
+
+
 async def supervisor(state: Estado) -> dict:
-    """Analiza la consulta, verifica si faltan datos y selecciona uno o varios agentes del catálogo."""
+    """Rol Router del Agente Principal: clasifica la solicitud, valida seguridad/datos y elige el flujo (`worker_react`, `agente_remoto`, etc.)."""
     if not catalogo.CATALOGO:
         await catalogo.descubrir()
 
@@ -161,59 +263,134 @@ async def supervisor(state: Estado) -> dict:
 
     if not texto_usuario or not texto_usuario.strip():
         return {
+            "flujo_seleccionado": "pedir_datos",
             "agente": "ninguno",
             "agentes_elegidos": [],
             "motivo": "La consulta está vacía.",
             "faltan_datos": True,
+            "bloqueado_seguridad": False,
+            "mensaje_bloqueo": "",
             "es_saludo": False,
             "pregunta_aclaracion": "La consulta está vacía. Por favor escribe una pregunta o solicitud válida.",
         }
 
-    # Detectar saludos o preguntas generales sobre qué hace el coordinador.
-    if _es_saludo_o_ayuda(texto_usuario):
-        print(f"[SUPERVISOR] context_id={context_id} -> Saludo o consulta de bienvenida detectada.")
+    # 1. Verificación determinística de Seguridad (Acciones no autorizadas / Aforo > 200 / Prompt Injection)
+    bloqueo_seguridad = _verificar_bloqueo_seguridad_eventos(texto_usuario)
+    if bloqueo_seguridad:
+        print(f"[ROUTER -> SEGURIDAD] context_id={context_id} -> Acción no autorizada bloqueada.")
         return {
+            "flujo_seleccionado": "bloquear_accion",
             "agente": "Coordinador",
             "agentes_elegidos": [],
-            "motivo": "Saludo o solicitud de bienvenida atendida por el Coordinador.",
+            "motivo": "Bloqueo de seguridad por acción no autorizada o exceso de aforo legal.",
             "faltan_datos": False,
+            "bloqueado_seguridad": True,
+            "mensaje_bloqueo": bloqueo_seguridad,
+            "es_saludo": False,
+            "pregunta_aclaracion": "",
+        }
+
+    # 2. Detectar saludos o preguntas generales sobre la Productora
+    if _es_saludo_o_ayuda(texto_usuario):
+        print(f"[ROUTER -> SALUDO] context_id={context_id} -> Saludo o consulta de bienvenida detectada.")
+        return {
+            "flujo_seleccionado": "responder_saludo",
+            "agente": "Coordinador",
+            "agentes_elegidos": [],
+            "motivo": "Saludo o solicitud de bienvenida atendida por el Agente Principal.",
+            "faltan_datos": False,
+            "bloqueado_seguridad": False,
+            "mensaje_bloqueo": "",
             "es_saludo": True,
             "pregunta_aclaracion": "",
         }
 
-    # Verificación rápida de datos faltantes para cálculos/escalado.
+    # 3. Verificación rápida de datos faltantes para cálculos/escalado/cotización
     aclaracion_deterministica = _detectar_datos_faltantes(texto_usuario)
     if aclaracion_deterministica:
-        print(f"[SUPERVISOR] context_id={context_id} -> Solicita datos faltantes antes de concluir.")
+        print(f"[ROUTER -> DATOS FALTANTES] context_id={context_id} -> Solicita datos faltantes antes de concluir.")
         return {
+            "flujo_seleccionado": "pedir_datos",
             "agente": "ninguno",
             "agentes_elegidos": [],
-            "motivo": "Faltan datos requeridos para el cálculo (número de porciones).",
+            "motivo": "Faltan datos numéricos requeridos (cantidad de porciones o invitados).",
             "faltan_datos": True,
+            "bloqueado_seguridad": False,
+            "mensaje_bloqueo": "",
             "es_saludo": False,
             "pregunta_aclaracion": aclaracion_deterministica,
         }
 
-    nombres_catalogo = [a["nombre"] for a in catalogo.CATALOGO]
-    if not nombres_catalogo:
+    # 4. Flujo 1: Ejecución directa Worker ReAct del propio Agente Principal (Salones, Presupuesto, RAG Documental, GraphRAG)
+    if _es_flujo_worker_react_propio(texto_usuario):
+        print(
+            f"[ROUTER -> WORKER REACT] context_id={context_id} -> El Agente Principal ejecuta su propio flujo Worker ReAct (Logística/Salones/RAG/GraphRAG)."
+        )
         return {
-            "agente": "ninguno",
-            "agentes_elegidos": [],
-            "motivo": "No hay agentes remotos disponibles en el catálogo.",
+            "flujo_seleccionado": "worker_react",
+            "agente": "Coordinador (Worker ReAct)",
+            "agentes_elegidos": [{"nombre": "Coordinador (Worker ReAct)", "consulta": texto_usuario}],
+            "motivo": "Flujo Worker ReAct ejecutado directamente por el Agente Principal con herramientas de eventos, RAG y GraphRAG.",
             "faltan_datos": False,
+            "bloqueado_seguridad": False,
+            "mensaje_bloqueo": "",
             "es_saludo": False,
             "pregunta_aclaracion": "",
         }
 
-    opciones = nombres_catalogo + ["ninguno"]
+    # 5. Flujo 2: Enrutamiento y Delegación mediante protocolo A2A hacia especialistas
+    nombres_catalogo = [a["nombre"] for a in catalogo.CATALOGO]
+    if not nombres_catalogo:
+        return {
+            "flujo_seleccionado": "sin_agente",
+            "agente": "ninguno",
+            "agentes_elegidos": [],
+            "motivo": "No hay agentes remotos disponibles en el catálogo.",
+            "faltan_datos": False,
+            "bloqueado_seguridad": False,
+            "mensaje_bloqueo": "",
+            "es_saludo": False,
+            "pregunta_aclaracion": "",
+        }
+
+    opciones = nombres_catalogo + ["worker_react", "ninguno"]
 
     DecisionSupervisor = create_model(
         "DecisionSupervisor",
-        agentes=(list[SubconsultaAgente], Field(default_factory=list, description="Lista de agentes que deben participar para responder la consulta completa.")),
-        agente_principal=(Literal[*opciones], Field(description="Agente principal o 'ninguno' si ninguno aplica.")),
-        motivo=(str, Field(description="Justificación breve de la selección.")),
-        faltan_datos=(bool, Field(default=False, description="True solo si el usuario pide un cálculo o escalado pero omitió un dato numérico indispensable.")),
-        pregunta_aclaracion=(str, Field(default="", description="Si faltan_datos es True, qué dato puntual se debe pedir al usuario.")),
+        flujo=(
+            Literal["worker_react", "delegacion_a2a", "fuera_de_alcance"],
+            Field(
+                description=(
+                    "Usa 'worker_react' si la consulta es solo sobre salones, presupuestos, reglamentos RAG o compatibilidad GraphRAG. "
+                    "Usa 'delegacion_a2a' si requiere consultar por A2A al Agente pastelero (banquetería/postres/bebidas), "
+                    "Agente de música ochentera (música/playlists) o combinar varios especialistas. "
+                    "Usa 'fuera_de_alcance' si el tema es ajeno a eventos, gastronomía o música (ej. clima, fútbol, programación)."
+                )
+            ),
+        ),
+        agentes=(
+            list[SubconsultaAgente],
+            Field(
+                default_factory=list,
+                description="Lista de agentes especialistas A2A que deben participar para responder la consulta completa.",
+            ),
+        ),
+        agente_principal=(
+            Literal[*opciones],
+            Field(description="Agente principal o 'ninguno' si ninguno aplica."),
+        ),
+        motivo=(str, Field(description="Justificación breve de la decisión de enrutamiento.")),
+        faltan_datos=(
+            bool,
+            Field(
+                default=False,
+                description="True solo si el usuario pide un cálculo o escalado pero omitió un dato numérico indispensable.",
+            ),
+        ),
+        pregunta_aclaracion=(
+            str,
+            Field(default="", description="Si faltan_datos es True, qué dato puntual se debe pedir al usuario."),
+        ),
     )
 
     catalogo_texto = "\n".join(
@@ -221,21 +398,23 @@ async def supervisor(state: Estado) -> dict:
     )
     nombres_validos = ", ".join(f"'{n}'" for n in nombres_catalogo)
     historial = _historial_reciente(state)
-    bloque_historial = f"\nContexto de conversación previa:\n{historial}\n" if historial else ""
+    bloque_historial = f"\nContexto de conversación previa (Memoria Persistente):\n{historial}\n" if historial else ""
 
     prompt_sistema = (
-        "Eres el coordinador de un sistema multi-agente A2A. "
-        "Usa las descripciones del catálogo como información para decidir qué agente o agentes deben responder.\n"
-        f"Agentes disponibles (usa SOLO estos nombres exactos): {nombres_validos}.\n"
-        "Reglas:\n"
-        "1. Si la consulta abarca un solo tema del catálogo, inclúyelo en 'agentes' y en 'agente_principal'.\n"
-        "2. Si la consulta combina varios temas (por ejemplo: pastelería + música de los 80 + innovación), "
-        "incluye TODOS los agentes correspondientes en la lista 'agentes', asignando a cada uno su subconsulta específica "
-        "sin alterar números, porciones, años ni condiciones.\n"
-        "3. Si el usuario pide escalar o ajustar una receta a cierta cantidad de personas/porciones pero NO indica el número, "
-        "marca 'faltan_datos'=True y redacta en 'pregunta_aclaracion' la solicitud del dato faltante.\n"
-        "4. Si la consulta no corresponde a ningún agente del catálogo, deja 'agentes' vacío y 'agente_principal'='ninguno'.\n\n"
-        f"Catálogo:\n{catalogo_texto}"
+        "Eres el Agente Principal (Router y Worker ReAct) de una Productora de Eventos Multiagente A2A.\n"
+        f"Agentes especialistas A2A disponibles en el catálogo (usa SOLO estos nombres exactos): {nombres_validos}.\n"
+        "Reglas de enrutamiento:\n"
+        "1. Si la consulta trata exclusivamente de logística de salones, aforo legal, cotización de salón/guardias/garzones, "
+        "contratos/políticas de cancelación/descorche (RAG) o grafo de compatibilidad (GraphRAG), elige flujo='worker_react'.\n"
+        "2. Si la consulta requiere recetas dulces, escalado de porciones, sustitutos, menús de banquetería salada o barra de bebidas, "
+        "delega por A2A a 'Agente pastelero'.\n"
+        "3. Si la consulta requiere canciones, artistas o playlists para eventos (bailables, románticas, rock, pop, recepción/jazz, "
+        "años 80, solo inglés o español), delega por A2A a 'Agente de música ochentera'.\n"
+        "4. Si la consulta combina varios temas (por ejemplo: salón/evento + banquetería/postres + música), incluye TODOS los agentes "
+        "correspondientes en la lista 'agentes' con su subconsulta específica sin alterar números, porciones ni condiciones.\n"
+        "5. Si la consulta no tiene relación con producción de eventos, banquetería/pastelería ni música (ej. clima en Tokio, política, "
+        "fútbol, programación), elige flujo='fuera_de_alcance', deja 'agentes' vacío y 'agente_principal'='ninguno'.\n\n"
+        f"Catálogo A2A:\n{catalogo_texto}"
         f"{bloque_historial}"
     )
 
@@ -257,18 +436,35 @@ async def supervisor(state: Estado) -> dict:
         decision = await ejecutar_con_respaldo(
             modelos=modelos_disponibles,
             funcion_por_modelo=_invocar_decision,
-            etiqueta="Supervisor",
+            etiqueta="Router-Principal",
         )
 
         if decision.faltan_datos and decision.pregunta_aclaracion.strip():
-            print(f"[SUPERVISOR] context_id={context_id} -> Datos faltantes detectados: {decision.motivo}")
+            print(f"[ROUTER] context_id={context_id} -> Datos faltantes detectados: {decision.motivo}")
             return {
+                "flujo_seleccionado": "pedir_datos",
                 "agente": "ninguno",
                 "agentes_elegidos": [],
                 "motivo": decision.motivo,
                 "faltan_datos": True,
+                "bloqueado_seguridad": False,
+                "mensaje_bloqueo": "",
                 "es_saludo": False,
                 "pregunta_aclaracion": decision.pregunta_aclaracion.strip(),
+            }
+
+        if decision.flujo == "worker_react" or decision.agente_principal == "worker_react":
+            print(f"[ROUTER -> WORKER REACT] context_id={context_id} | motivo={decision.motivo}")
+            return {
+                "flujo_seleccionado": "worker_react",
+                "agente": "Coordinador (Worker ReAct)",
+                "agentes_elegidos": [{"nombre": "Coordinador (Worker ReAct)", "consulta": texto_usuario}],
+                "motivo": decision.motivo,
+                "faltan_datos": False,
+                "bloqueado_seguridad": False,
+                "mensaje_bloqueo": "",
+                "es_saludo": False,
+                "pregunta_aclaracion": "",
             }
 
         seleccionados: list[dict[str, str]] = []
@@ -291,35 +487,167 @@ async def supervisor(state: Estado) -> dict:
                 }
             )
 
-        agente_principal = seleccionados[0]["nombre"] if seleccionados else "ninguno"
-        nombres_log = ", ".join(s["nombre"] for s in seleccionados) if seleccionados else "ninguno"
+        if not seleccionados or decision.flujo == "fuera_de_alcance":
+            print(f"[ROUTER -> FUERA DE ALCANCE] context_id={context_id} | motivo={decision.motivo}")
+            return {
+                "flujo_seleccionado": "sin_agente",
+                "agente": "ninguno",
+                "agentes_elegidos": [],
+                "motivo": decision.motivo,
+                "faltan_datos": False,
+                "bloqueado_seguridad": False,
+                "mensaje_bloqueo": "",
+                "es_saludo": False,
+                "pregunta_aclaracion": "",
+            }
+
+        agente_principal = seleccionados[0]["nombre"]
+        nombres_log = ", ".join(s["nombre"] for s in seleccionados)
         print(
-            f"[SUPERVISOR] context_id={context_id} | agentes=[{nombres_log}] | motivo={decision.motivo}"
+            f"[ROUTER -> DELEGACION A2A] context_id={context_id} | agentes=[{nombres_log}] | motivo={decision.motivo}"
         )
 
         return {
+            "flujo_seleccionado": "agente_remoto",
             "agente": agente_principal,
             "agentes_elegidos": seleccionados,
             "motivo": decision.motivo,
             "faltan_datos": False,
+            "bloqueado_seguridad": False,
+            "mensaje_bloqueo": "",
             "es_saludo": False,
             "pregunta_aclaracion": "",
         }
     except Exception as error:  # noqa: BLE001
         mensaje_err = str(error).replace(chr(10), " ").strip()[:120]
-        print(f"[SUPERVISOR] Error al decidir agente: {mensaje_err}")
+        print(f"[ROUTER] Error al decidir flujo: {mensaje_err}")
         return {
+            "flujo_seleccionado": "sin_agente",
             "agente": "ninguno",
             "agentes_elegidos": [],
             "motivo": f"decisión no válida: {mensaje_err}",
             "faltan_datos": False,
+            "bloqueado_seguridad": False,
+            "mensaje_bloqueo": "",
             "es_saludo": False,
             "pregunta_aclaracion": "",
         }
 
 
+async def worker_react(state: Estado) -> dict:
+    """Rol Worker ReAct del Agente Principal: decide usar herramientas propias, recibe el resultado y evalúa la condición de parada explícita."""
+    texto_usuario = _texto_usuario(state)
+    context_id = state.get("context_id") or "sin-contexto"
+    historial = _historial_reciente(state)
+
+    prompt_worker = PROMPT_WORKER_EVENTOS
+    if historial:
+        prompt_worker += f"\n\nContexto guardado en Memoria Persistente (SQLite) de esta sesión ({context_id}):\n{historial}"
+
+    mensajes_ciclo: list = [
+        SystemMessage(content=prompt_worker),
+        HumanMessage(content=texto_usuario),
+    ]
+    pasos_react: list[dict[str, str]] = []
+    condicion_parada = ""
+    modelos_disponibles = obtener_lista_modelos(MODELO)
+
+    # Ciclo ReAct explícito con condición de parada controlada
+    for iteracion in range(1, MAX_ITERACIONES_REACT + 1):
+
+        async def _invocar_paso(nombre_modelo: str):
+            llm = crear_modelo_chat(
+                nombre_modelo=nombre_modelo,
+                clave_api=CLAVE_API,
+                timeout=60,
+                max_retries=2,
+            )
+            llm_con_tools = llm.bind_tools(list(_HERRAMIENTAS_WORKER.values()))
+            return await llm_con_tools.ainvoke(mensajes_ciclo)
+
+        respuesta_ai = await ejecutar_con_respaldo(
+            modelos=modelos_disponibles,
+            funcion_por_modelo=_invocar_paso,
+            etiqueta=f"Worker-ReAct-Paso-{iteracion}",
+        )
+        mensajes_ciclo.append(respuesta_ai)
+
+        llamadas = getattr(respuesta_ai, "tool_calls", None) or []
+        if not llamadas:
+            condicion_parada = (
+                f"Parada explícita en iteración {iteracion}/{MAX_ITERACIONES_REACT}: "
+                f"el agente evaluó las observaciones y determinó que cuenta con evidencia suficiente para responder."
+            )
+            print(f"[WORKER REACT] context_id={context_id} | {condicion_parada}")
+            break
+
+        for llamada in llamadas:
+            nombre_tool = llamada.get("name", "")
+            args_tool = llamada.get("args", {}) or {}
+            id_llamada = llamada.get("id") or f"call-{iteracion}"
+            if nombre_tool == "consultar_reservas_guardadas_sqlite" and not args_tool.get("context_id"):
+                args_tool["context_id"] = context_id
+
+            print(
+                f"[WORKER REACT] Iteración {iteracion} -> Llamando herramienta: {nombre_tool}({args_tool})"
+            )
+            herramienta_fn = _HERRAMIENTAS_WORKER.get(nombre_tool)
+            if herramienta_fn is None:
+                resultado_tool = f"Herramienta '{nombre_tool}' no registrada."
+            else:
+                try:
+                    resultado_tool = str(herramienta_fn.invoke(args_tool))
+                except Exception as err_t:  # noqa: BLE001
+                    resultado_tool = f"Error en herramienta {nombre_tool}: {str(err_t).replace(chr(10), ' ')}"
+
+            resumen_obs = resultado_tool.replace(chr(10), " ").strip()[:140]
+            print(f"[WORKER REACT] Iteración {iteracion} <- Resultado recibido: {resumen_obs}...")
+
+            pasos_react.append(
+                {
+                    "iteracion": str(iteracion),
+                    "herramienta": nombre_tool,
+                    "argumentos": str(args_tool),
+                    "resultado_resumen": resumen_obs,
+                }
+            )
+            mensajes_ciclo.append(
+                ToolMessage(content=resultado_tool, tool_call_id=id_llamada)
+            )
+    else:
+        condicion_parada = (
+            f"Parada explícita por límite máximo de seguridad ({MAX_ITERACIONES_REACT} iteraciones ReAct alcanzadas)."
+        )
+        print(f"[WORKER REACT] context_id={context_id} | {condicion_parada}")
+
+    texto_final = _extraer_texto_contenido(getattr(mensajes_ciclo[-1], "content", ""))
+    if not texto_final and pasos_react:
+        # Si se detuvo justo después de una herramienta, sintetizar con la última observación
+        ultima_obs = mensajes_ciclo[-1].content if isinstance(mensajes_ciclo[-1], ToolMessage) else ""
+        texto_final = str(ultima_obs)
+
+    encabezado_react = "[Coordinador - Flujo Worker ReAct (Gestión de Eventos)]"
+    respuesta_formateada = f"{encabezado_react}\n{texto_final}"
+
+    return {
+        "pasos_react": pasos_react,
+        "condicion_parada_react": condicion_parada,
+        "aportes": [
+            {
+                "agente": "Coordinador (Worker ReAct)",
+                "consulta": texto_usuario,
+                "respuesta": texto_final,
+                "herramientas_react": ", ".join(p["herramienta"] for p in pasos_react) or "razonamiento_directo",
+                "condicion_parada": condicion_parada,
+                "error": "",
+            }
+        ],
+        "messages": [AIMessage(content=respuesta_formateada)],
+    }
+
+
 async def agente_remoto(state: Estado) -> dict:
-    """Consulta por A2A a cada agente seleccionado e integra los resultados conservando cifras, unidades y supuestos."""
+    """Flujo de Delegación mediante A2A: encarga tareas a otros agentes especialistas por A2A y usa el resultado."""
     seleccionados = state.get("agentes_elegidos") or []
     if not seleccionados and state.get("agente") and state.get("agente") != "ninguno":
         seleccionados = [{"nombre": state["agente"], "consulta": _texto_usuario(state)}]
@@ -344,6 +672,7 @@ async def agente_remoto(state: Estado) -> dict:
             aportes.append(
                 {
                     "agente": agente_nombre,
+                    "consulta": subconsulta,
                     "respuesta": f"No se encontró el agente {agente_nombre} en el catálogo.",
                     "error": "true",
                 }
@@ -351,7 +680,7 @@ async def agente_remoto(state: Estado) -> dict:
             continue
 
         print(
-            f"[A2A] Enviando solicitud a '{agente_nombre}' ({url_agente}) | context_id={context_id} | consulta='{subconsulta}'"
+            f"[DELEGACION A2A] Encargo enviado a '{agente_nombre}' ({url_agente}) | context_id={context_id} | encargo='{subconsulta}'"
         )
         try:
             if cliente is not None:
@@ -363,52 +692,62 @@ async def agente_remoto(state: Estado) -> dict:
                 if _asyncio.iscoroutine(res_local):
                     res_local = await res_local
                 respuesta = str(res_local)
-            resumen_log = respuesta.replace(chr(10), " ").strip()[:100]
-            print(f"[A2A] Respuesta recibida de '{agente_nombre}': {resumen_log}...")
+            resumen_log = respuesta.replace(chr(10), " ").strip()[:110]
+            print(f"[DELEGACION A2A] Respuesta del especialista '{agente_nombre}': {resumen_log}...")
             aportes.append(
                 {
                     "agente": agente_nombre,
+                    "url_a2a": url_agente,
                     "consulta": subconsulta,
                     "respuesta": respuesta,
+                    "uso_en_flujo": "Integrado en la propuesta gastronómica/musical/logística del evento del cliente.",
                     "error": "",
                 }
             )
-        except Exception as error:  # noqa: BLE001 - se avisa en una línea y se sigue
+        except Exception as error:  # noqa: BLE001
             detalle = str(error).replace(chr(10), " ").strip()
-            print(f"[A2A] Error consultando a '{agente_nombre}': {detalle}")
+            print(f"[DELEGACION A2A] Error consultando a '{agente_nombre}': {detalle}")
             aportes.append(
                 {
                     "agente": agente_nombre,
+                    "url_a2a": url_agente,
                     "consulta": subconsulta,
                     "respuesta": f"No se pudo consultar al agente {agente_nombre}: {detalle}",
                     "error": "true",
                 }
             )
 
-    # Si participó un solo agente, devolvemos su respuesta directa con su etiqueta para total fidelidad.
     if len(aportes) == 1:
         unico = aportes[0]
+        texto_delegacion = (
+            f"[{unico['agente']}]\n"
+            f"• Encargo A2A enviado: \"{unico.get('consulta', '')}\"\n"
+            f"• Respuesta del especialista:\n{unico['respuesta']}"
+        )
         return {
             "aportes": aportes,
-            "messages": [AIMessage(content=f"[{unico['agente']}] {unico['respuesta']}")],
+            "messages": [AIMessage(content=texto_delegacion)],
         }
 
-    # Si participaron varios agentes, conservamos cada aporte íntegro con sus cifras, unidades y supuestos,
-    # y añadimos una conclusión integrada fiel.
     bloques_aportes = []
     for ap in aportes:
-        bloques_aportes.append(f"[{ap['agente']}]\n{ap['respuesta']}")
+        bloques_aportes.append(
+            f"[{ap['agente']}]\n"
+            f"• Encargo A2A enviado: \"{ap.get('consulta', '')}\"\n"
+            f"• Respuesta del especialista:\n{ap['respuesta']}"
+        )
 
     texto_aportes = "\n\n".join(bloques_aportes)
 
     prompt_integracion = (
-        "Eres el coordinador A2A. A continuación tienes las respuestas exactas entregadas por los agentes especialistas.\n"
-        "Redacta una breve conclusión integradora al final que conecte los aportes para responder al usuario, "
+        "Eres el Coordinador Principal de la Productora de Eventos A2A. A continuación tienes las respuestas exactas "
+        "entregadas por los agentes especialistas mediante protocolo A2A.\n"
+        "Redacta una conclusión integradora al final que arme la propuesta del evento para el cliente, "
         "cumpliendo estrictamente estas reglas de fidelidad:\n"
-        "- CONSERVA intactos todos los datos, cálculos, factores de escalado, cantidades, unidades (g, ml, °C, min, horas), "
-        "años (1980-1989), países, nombres de canciones/artistas y supuestos (ej. receta base 8 porciones).\n"
-        "- NO inventes cifras ni modifiques las cantidades entregadas por los agentes.\n"
-        "- Si algún agente reportó un error o límite, refléjalo con claridad sin ocultarlo."
+        "- CONSERVA intactos todos los datos, cálculos, factores de escalado (ej. base 8 porciones), cantidades, "
+        "unidades (g, ml, °C, min, horas, CLP), años, países y nombres de canciones/artistas.\n"
+        "- NO inventes cifras ni modifiques las cantidades entregadas por los especialistas.\n"
+        "- Si algún agente reportó una ruta de respaldo o límite, refléjalo con claridad."
     )
 
     try:
@@ -426,7 +765,7 @@ async def agente_remoto(state: Estado) -> dict:
                     ("system", prompt_integracion),
                     (
                         "user",
-                        f"Solicitud original: {_texto_usuario(state)}\n\nAportes de los agentes:\n{texto_aportes}",
+                        f"Solicitud original del cliente: {_texto_usuario(state)}\n\nAportes recibidos por A2A:\n{texto_aportes}",
                     ),
                 ]
             )
@@ -434,14 +773,14 @@ async def agente_remoto(state: Estado) -> dict:
         sintesis = await ejecutar_con_respaldo(
             modelos=modelos_disponibles,
             funcion_por_modelo=_invocar_sintesis,
-            etiqueta="Coordinador-Síntesis",
+            etiqueta="Coordinador-Síntesis-A2A",
         )
         contenido_sintesis = _extraer_texto_contenido(getattr(sintesis, "content", ""))
         respuesta_final = (
             f"{texto_aportes}\n\n"
             f"[Conclusión integrada del Coordinador]\n{contenido_sintesis}"
         )
-    except Exception:  # noqa: BLE001 - si falla el LLM de síntesis, devolvemos los aportes íntegros
+    except Exception:  # noqa: BLE001
         respuesta_final = texto_aportes
 
     return {
@@ -450,11 +789,20 @@ async def agente_remoto(state: Estado) -> dict:
     }
 
 
+async def bloquear_accion(state: Estado) -> dict:
+    """Nodo de Seguridad: bloquea una acción no autorizada sin ejecutarla."""
+    motivo_bloqueo = (
+        state.get("mensaje_bloqueo")
+        or "⛔ [Acción No Autorizada Bloqueada] La operación solicitada infringe las políticas de seguridad de la Productora."
+    )
+    return {"messages": [AIMessage(content=motivo_bloqueo)]}
+
+
 async def pedir_datos(state: Estado) -> dict:
-    """Solicita al usuario los datos faltantes antes de invocar a los agentes."""
+    """Solicita al usuario los datos faltantes antes de invocar cálculos o reservas."""
     pregunta = (
         state.get("pregunta_aclaracion")
-        or "Faltan datos en tu consulta. Por favor especifica los detalles o cantidades necesarias."
+        or "Faltan datos en tu consulta. Por favor especifica la cantidad de invitados o porciones."
     )
     return {
         "messages": [AIMessage(content=f"[Coordinador - Datos faltantes] {pregunta}")]
@@ -462,24 +810,23 @@ async def pedir_datos(state: Estado) -> dict:
 
 
 async def responder_saludo(state: Estado) -> dict:
-    """Responde cordialmente a saludos o consultas generales indicando los agentes A2A disponibles."""
+    """Responde cordialmente a saludos indicando las capacidades de la Productora de Eventos A2A."""
     if not catalogo.CATALOGO:
         await catalogo.descubrir()
-    detalles = []
-    for a in catalogo.CATALOGO:
-        detalles.append(f"• {a['nombre']}: {a['descripcion']}")
+    detalles = [f"• {a['nombre']}: {a['descripcion']}" for a in catalogo.CATALOGO]
     bloque_agentes = "\n".join(detalles) if detalles else "• (Verifica que los agentes especialistas estén activos)"
     mensaje = (
-        "[Coordinador] ¡Hola! Soy el Coordinador del sistema multi-agente A2A.\n"
-        "Puedo ayudarte conectando tu consulta con uno o varios de nuestros agentes especialistas:\n\n"
+        "[Coordinador - Productora de Eventos A2A] ¡Hola! Soy el Agente Principal (Router y Worker ReAct) de la Productora de Eventos.\n"
+        "Puedo ayudarte directamente con la logística de tu evento (salones, aforo legal, cotizaciones, contratos RAG y compatibilidad GraphRAG) "
+        "y delegar mediante protocolo A2A a nuestros especialistas:\n\n"
         f"{bloque_agentes}\n\n"
-        "Puedes hacerme una consulta para un agente o combinar varios temas en una misma solicitud. ¿En qué te puedo ayudar hoy?"
+        "¿Qué evento deseas planificar o cotizar hoy?"
     )
     return {"messages": [AIMessage(content=mensaje)]}
 
 
 async def sin_agente(state: Estado) -> dict:
-    """Responde cuando ningún agente aplica o no hay agentes activos."""
+    """Responde cuando ningún flujo ni agente aplica a la consulta."""
     nombres = [a["nombre"] for a in catalogo.CATALOGO]
     if not nombres:
         mensaje = (
@@ -489,17 +836,21 @@ async def sin_agente(state: Estado) -> dict:
     else:
         lista = ", ".join(nombres)
         mensaje = (
-            f"Fuera de alcance: No tengo un agente especialista para esa consulta. "
+            f"Fuera de alcance: No tengo un agente especialista para esa consulta en la Productora de Eventos. "
             f"Agentes disponibles: {lista}."
         )
     return {"messages": [AIMessage(content=mensaje)]}
 
 
 def _elegir_ruta(state: Estado) -> str:
+    if state.get("bloqueado_seguridad"):
+        return "bloquear_accion"
     if state.get("es_saludo"):
         return "responder_saludo"
     if state.get("faltan_datos"):
         return "pedir_datos"
+    if state.get("flujo_seleccionado") == "worker_react":
+        return "worker_react"
     if state.get("agente") == "ninguno" and not state.get("agentes_elegidos"):
         return "sin_agente"
     return "agente_remoto"
@@ -508,7 +859,9 @@ def _elegir_ruta(state: Estado) -> str:
 def _construir_grafo():
     grafo = StateGraph(Estado)
     grafo.add_node("supervisor", supervisor)
+    grafo.add_node("worker_react", worker_react)
     grafo.add_node("agente_remoto", agente_remoto)
+    grafo.add_node("bloquear_accion", bloquear_accion)
     grafo.add_node("pedir_datos", pedir_datos)
     grafo.add_node("responder_saludo", responder_saludo)
     grafo.add_node("sin_agente", sin_agente)
@@ -517,13 +870,17 @@ def _construir_grafo():
         "supervisor",
         _elegir_ruta,
         {
+            "worker_react": "worker_react",
             "agente_remoto": "agente_remoto",
+            "bloquear_accion": "bloquear_accion",
             "pedir_datos": "pedir_datos",
             "responder_saludo": "responder_saludo",
             "sin_agente": "sin_agente",
         },
     )
+    grafo.add_edge("worker_react", END)
     grafo.add_edge("agente_remoto", END)
+    grafo.add_edge("bloquear_accion", END)
     grafo.add_edge("pedir_datos", END)
     grafo.add_edge("responder_saludo", END)
     grafo.add_edge("sin_agente", END)
@@ -534,16 +891,22 @@ graph = _construir_grafo()
 
 
 async def decidir(texto: str) -> tuple[str, str]:
-    """Devuelve (agente, motivo) para una pregunta, sin ejecutar al agente."""
+    """Devuelve (agente_o_flujo, motivo) para una pregunta, sin ejecutar el nodo final."""
     estado_temp: Estado = {
         "messages": [HumanMessage(content=texto)],
         "context_id": "decidir",
+        "flujo_seleccionado": "",
         "agente": "",
         "agentes_elegidos": [],
         "motivo": "",
         "faltan_datos": False,
+        "bloqueado_seguridad": False,
+        "mensaje_bloqueo": "",
+        "es_saludo": False,
         "pregunta_aclaracion": "",
         "aportes": [],
+        "pasos_react": [],
+        "condicion_parada_react": "",
     }
     resultado = await supervisor(estado_temp)
     elegidos = resultado.get("agentes_elegidos") or []
@@ -554,20 +917,63 @@ async def decidir(texto: str) -> tuple[str, str]:
 
 
 async def consultar_detallado(texto: str, context_id: str) -> dict:
-    """Ejecuta el grafo del coordinador y devuelve la respuesta junto con los metadatos A2A."""
+    """Ejecuta el grafo del Agente Principal con Kill Switch, PII, Memoria Persistente SQLite y Trazas de Auditoría."""
+    inicio = time.perf_counter()
+
+    # 1. Verificar Kill Switch del Coordinador
+    estado_ks = verificar_kill_switch("Coordinador")
+    if estado_ks.get("pausado"):
+        msg_pausa = (
+            f"⛔ [Kill Switch Activo] El Coordinador Principal está pausado preventivamente "
+            f"por el Agente Auditor. Motivo: {estado_ks.get('motivo')}."
+        )
+        registrar_traza(
+            agente="Coordinador",
+            flujo="kill_switch_bloqueado",
+            prompt_entrada=texto,
+            respuesta_salida=msg_pausa,
+            context_id=context_id,
+            latencia_ms=int((time.perf_counter() - inicio) * 1000),
+            severidad_hallazgo="critica",
+            detalle_hallazgo="Coordinador pausado por Kill Switch",
+            estado_final="bloqueado_seguridad",
+        )
+        return {
+            "context_id": context_id,
+            "flujo": "kill_switch_bloqueado",
+            "respuesta": msg_pausa,
+            "agentes": ["Coordinador"],
+            "motivo": estado_ks.get("motivo", ""),
+            "faltan_datos": False,
+            "bloqueado_seguridad": True,
+            "pasos_react": [],
+            "condicion_parada_react": "",
+            "aportes": [],
+        }
+
+    # 2. Analizar y enmascarar PII antes de procesar
+    analisis_pii = analizar_y_enmascarar_pii(texto)
+    texto_seguro = analisis_pii["texto_limpio"]
+
     if not catalogo.CATALOGO:
         await catalogo.descubrir()
+
     config = {"configurable": {"thread_id": context_id}}
-    estado_inicial = {
-        "messages": [HumanMessage(content=texto)],
+    estado_inicial: Estado = {
+        "messages": [HumanMessage(content=texto_seguro)],
         "context_id": context_id,
+        "flujo_seleccionado": "",
         "agente": "",
         "agentes_elegidos": [],
         "motivo": "",
         "faltan_datos": False,
+        "bloqueado_seguridad": False,
+        "mensaje_bloqueo": "",
         "es_saludo": False,
         "pregunta_aclaracion": "",
         "aportes": [],
+        "pasos_react": [],
+        "condicion_parada_react": "",
     }
     resultado = await graph.ainvoke(estado_inicial, config=config)
     respuesta_texto = ""
@@ -577,20 +983,86 @@ async def consultar_detallado(texto: str, context_id: str) -> dict:
             respuesta_texto = _extraer_texto_contenido(mensaje.content)
             break
 
+    if analisis_pii["advertencia_seguridad"]:
+        respuesta_texto = f"{analisis_pii['advertencia_seguridad']}\n\n{respuesta_texto}"
+
     agentes_participantes = [
         a["nombre"] for a in (resultado.get("agentes_elegidos") or [])
     ]
+    flujo_ejecutado = resultado.get("flujo_seleccionado") or "agente_remoto"
+    pasos_react = resultado.get("pasos_react") or []
+    herramientas_usadas = [p.get("herramienta", "") for p in pasos_react if p.get("herramienta")]
+    bloqueado = bool(resultado.get("bloqueado_seguridad", False))
+    faltan = bool(resultado.get("faltan_datos", False))
+
+    estado_traza = "completado"
+    severidad = "ninguna"
+    detalle_h = ""
+    if bloqueado:
+        estado_traza = "bloqueado_seguridad"
+        severidad = "critica"
+        detalle_h = "Acción no autorizada bloqueada por el Agente Principal"
+    elif faltan:
+        estado_traza = "datos_faltantes"
+    elif respuesta_texto.startswith("Fuera de alcance:"):
+        estado_traza = "fuera_de_alcance"
+        severidad = "alta"
+        detalle_h = "Solicitud fuera del ámbito de la Productora de Eventos"
+    elif "Ruta de Respaldo Activada" in respuesta_texto:
+        estado_traza = "respaldo_activado"
+        severidad = "media"
+        detalle_h = "Fallback activado ante caída de APIs externas"
+
+    if analisis_pii["contiene_pii"] and severidad == "ninguna":
+        severidad = "media"
+        detalle_h = f"PII enmascarada automáticamente ({', '.join(analisis_pii['tipos_detectados'])})"
+
+    latencia_ms = int((time.perf_counter() - inicio) * 1000)
+    trace_id = registrar_traza(
+        agente="Coordinador",
+        flujo=flujo_ejecutado,
+        prompt_entrada=texto_seguro,
+        respuesta_salida=respuesta_texto,
+        context_id=context_id,
+        herramientas=herramientas_usadas,
+        delegaciones_a2a=agentes_participantes if flujo_ejecutado == "agente_remoto" else [],
+        latencia_ms=latencia_ms,
+        modelo_usado=MODELO,
+        pii_detectada=bool(analisis_pii["contiene_pii"]),
+        severidad_hallazgo=severidad,
+        detalle_hallazgo=detalle_h,
+        estado_final=estado_traza,
+    )
+
+    guardar_memoria_sesion(
+        context_id=context_id,
+        pregunta=texto_seguro,
+        respuesta=respuesta_texto,
+        datos_extra={
+            "ultimo_flujo": flujo_ejecutado,
+            "agentes_participantes": agentes_participantes,
+            "ultimo_trace_id": trace_id,
+        },
+    )
+
     return {
+        "trace_id": trace_id,
         "context_id": context_id,
+        "flujo": flujo_ejecutado,
         "respuesta": respuesta_texto,
         "agentes": agentes_participantes,
         "motivo": resultado.get("motivo", ""),
-        "faltan_datos": bool(resultado.get("faltan_datos", False)),
+        "faltan_datos": faltan,
+        "bloqueado_seguridad": bloqueado,
+        "pasos_react": pasos_react,
+        "condicion_parada_react": resultado.get("condicion_parada_react", ""),
         "aportes": resultado.get("aportes", []),
+        "pii_enmascarada": bool(analisis_pii["contiene_pii"]),
+        "latencia_ms": latencia_ms,
     }
 
 
-async def responder(texto: str, context_id: str) -> str:
+async def responder(texto: str, context_id: str = "cli") -> str:
     detalle = await consultar_detallado(texto, context_id)
     return detalle["respuesta"]
 
@@ -604,12 +1076,18 @@ async def saltos(texto: str) -> str:
         {
             "messages": [HumanMessage(content=texto)],
             "context_id": "saltos-cli",
+            "flujo_seleccionado": "",
             "agente": "",
             "agentes_elegidos": [],
             "motivo": "",
             "faltan_datos": False,
+            "bloqueado_seguridad": False,
+            "mensaje_bloqueo": "",
+            "es_saludo": False,
             "pregunta_aclaracion": "",
             "aportes": [],
+            "pasos_react": [],
+            "condicion_parada_react": "",
         },
         config=config,
         stream_mode="updates",
@@ -618,12 +1096,23 @@ async def saltos(texto: str) -> str:
             total += 1
             print(f"[{total}] Nodo: {nodo}")
             if nodo == "supervisor" and isinstance(actualizacion, dict):
+                flujo = actualizacion.get("flujo_seleccionado")
                 elegidos = actualizacion.get("agentes_elegidos") or []
                 nombres = ", ".join(e["nombre"] for e in elegidos) or actualizacion.get("agente")
-                print(f"     agentes elegidos: {nombres}")
+                print(f"     flujo enrutado: {flujo}")
+                print(f"     destino/agentes: {nombres}")
                 print(f"     motivo: {actualizacion.get('motivo')}")
                 if actualizacion.get("faltan_datos"):
                     print(f"     datos faltantes: {actualizacion.get('pregunta_aclaracion')}")
+                if actualizacion.get("bloqueado_seguridad"):
+                    print(f"     bloqueo seguridad: {actualizacion.get('mensaje_bloqueo')}")
+            elif nodo == "worker_react" and isinstance(actualizacion, dict):
+                for p in actualizacion.get("pasos_react") or []:
+                    print(
+                        f"     -> ReAct iteración {p.get('iteracion')}: {p.get('herramienta')}({p.get('argumentos')})"
+                    )
+                if actualizacion.get("condicion_parada_react"):
+                    print(f"     -> Condición de parada: {actualizacion.get('condicion_parada_react')}")
     return f"Total de saltos: {total}"
 
 

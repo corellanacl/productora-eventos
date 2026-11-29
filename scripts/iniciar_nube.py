@@ -1,7 +1,7 @@
-"""Arranque unificado de todos los agentes A2A y del Servicio FastAPI + Canal Web.
+"""Arranque unificado de todos los agentes A2A de la Productora de Eventos y del Servicio FastAPI + Canal Web.
 
 Útil tanto para despliegue en la nube (Microsoft Azure App Service / Container Apps)
-como para iniciar todo el ecosistema local con un solo comando:
+como para iniciar todo el ecosistema local en una sola terminal:
     python scripts/iniciar_nube.py
 """
 
@@ -18,10 +18,10 @@ if str(RAIZ) not in sys.path:
     sys.path.insert(0, str(RAIZ))
 
 SERVICIOS_INTERNOS = [
-    ("Agente Pastelero", "src.agente_pastelero.server:app", "8002"),
-    ("Agente Música Ochentera", "src.agente_musica.server:app", "8003"),
-    ("Agente Innovación", "src.agente_innovacion.server:app", "8004"),
-    ("Coordinador A2A", "src.coordinador.server:app", "8007"),
+    ("Agente Banquetería y Pastelería", "src.agente_pastelero.server:app", "8002"),
+    ("Agente Musical y DJ de Eventos", "src.agente_musica.server:app", "8003"),
+    ("Agente Productor de Eventos", "src.agente_eventos.server:app", "8004"),
+    ("Coordinador Principal A2A", "src.coordinador.server:app", "8007"),
 ]
 
 
@@ -36,7 +36,7 @@ def main() -> int:
     # arrancamos en un único proceso liviano para evitar agotar RAM/CPU del plan de Azure (503).
     if os.getenv("WEBSITE_SITE_NAME"):
         print(
-            f"[AZURE] Iniciando Servicio FastAPI + Agentes A2A en modo nube ({host_principal}:{puerto_principal})..."
+            f"[AZURE] Iniciando Productora de Eventos FastAPI + Agentes A2A en modo nube ({host_principal}:{puerto_principal})..."
         )
         os.chdir(str(RAIZ))
         if str(RAIZ) not in sys.path:
@@ -72,7 +72,7 @@ def main() -> int:
         puerto_principal = os.getenv("PORT") or os.getenv("PUERTO_WEB") or "8000"
         host_principal = os.getenv("HOST_WEB", "0.0.0.0")
         print(
-            f"[ARRANQUE] Iniciando Servicio FastAPI Protegido + Canal Web en {host_principal}:{puerto_principal}..."
+            f"[ARRANQUE] Iniciando Servicio FastAPI Protegido + Canal Web Productora de Eventos en {host_principal}:{puerto_principal}..."
         )
 
         proc_web = subprocess.Popen(
@@ -92,7 +92,7 @@ def main() -> int:
         return proc_web.wait()
 
     except KeyboardInterrupt:
-        print("\n[DETENCION] Cerrando todos los servidores A2A...")
+        print("\n[DETENCION] Cerrando todos los servidores A2A de la Productora de Eventos...")
         return 0
     finally:
         for proc in reversed(procesos):

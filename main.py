@@ -1,10 +1,10 @@
 """
-Punto de entrada por terminal para los agentes del proyecto.
+Punto de entrada por terminal para los agentes de la Productora de Eventos A2A.
 
 Uso:
-    python main.py {pastelero|coordinador} "pregunta"
-    python main.py {pastelero|coordinador} "pregunta" --saltos
-    python main.py {pastelero|coordinador} --diagrama
+    python main.py {coordinador|eventos|pastelero|banquetero|musica} "pregunta"
+    python main.py {coordinador|eventos|pastelero|banquetero|musica} "pregunta" --saltos
+    python main.py {coordinador|eventos|pastelero|banquetero|musica} --diagrama
 """
 
 from __future__ import annotations
@@ -22,16 +22,15 @@ import asyncio
 import importlib
 from types import ModuleType
 
-# Agente -> paquete donde va a vivir su código.
+# Agente -> paquete donde vive su código.
 PAQUETES: dict[str, str] = {
     "coordinador": "src.coordinador",
+    "eventos": "src.agente_eventos",
     "pastelero": "src.agente_pastelero",
+    "banquetero": "src.agente_pastelero",
     "musica": "src.agente_musica",
-    "innovacion": "src.agente_innovacion",
 }
 
-# Por ahora cada agente puede implementarse con un grafo (graph.py)
-# o con una tripulación de agentes (crew.py). Se prueba primero graph.py.
 MODULOS: tuple[str, ...] = ("graph", "crew")
 
 
@@ -43,8 +42,6 @@ def cargar_agente(nombre: str) -> ModuleType | None:
         try:
             return importlib.import_module(ruta)
         except ModuleNotFoundError as error:
-            # Solo se ignora el caso "todavía no existe ese archivo".
-            # Un import roto por otra razón sí debe informarse.
             if error.name != ruta:
                 raise
     return None
@@ -52,7 +49,7 @@ def cargar_agente(nombre: str) -> ModuleType | None:
 
 def main(argv: list[str] | None = None) -> int:
     analizador = argparse.ArgumentParser(
-        description="Ejecuta un agente del proyecto desde la terminal."
+        description="Ejecuta un agente de la Productora de Eventos desde la terminal."
     )
     analizador.add_argument(
         "agente",
@@ -77,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     analizador.add_argument(
         "--context-id",
         default=None,
-        help="Identificador de conversación para conservar memoria entre llamadas.",
+        help="Identificador de conversación para conservar memoria persistente entre llamadas.",
     )
     analizador.add_argument(
         "--segunda",
@@ -101,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.pregunta and not args.segunda:
             print(
                 'Falta la pregunta. Ejemplo: python main.py '
-                f'{args.agente} "¿Qué me recomiendas?"'
+                f'{args.agente} "¿Qué salones tienen disponibles para 100 invitados?"'
             )
             return 2
 
@@ -144,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
 
     except Exception as error:
         # Regla del proyecto: error en una sola línea, sin stack trace.
-        print(f"Error: {error}")
+        print(f"Error: {str(error).replace(chr(10), ' ').strip()}")
         return 1
 
 

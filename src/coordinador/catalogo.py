@@ -1,4 +1,4 @@
-"""Descubrimiento del catálogo de agentes remotos y respaldo integrado para nube (Azure)."""
+"""Descubrimiento del catálogo de agentes remotos A2A y respaldo integrado para nube (Azure)."""
 
 from __future__ import annotations
 
@@ -19,23 +19,18 @@ CATALOGO: list[dict] = []
 
 URL_PASTELERO = os.getenv("URL_PASTELERO", "http://127.0.0.1:8002")
 URL_MUSICA = os.getenv("URL_MUSICA", "http://127.0.0.1:8003")
-URL_INNOVACION = os.getenv("URL_INNOVACION", "http://127.0.0.1:8004")
-
-# Otros agentes remotos que pueden estar configurados con nombres propios.
-URL_INVERSIONES = (
-    os.getenv("URL_INVERSIONES")
-    or os.getenv("URL_AGENTE_INVERSIONES")
-    or os.getenv("URLS_AGENTE_INVERSIONES")
-    or ""
+URL_EVENTOS = (
+    os.getenv("URL_EVENTOS")
+    or os.getenv("URL_INNOVACION")
+    or "http://127.0.0.1:8004"
 )
 
-# Direcciones de agentes de otros computadores (separadas por comas).
+# Direcciones adicionales de agentes remotos (separadas por comas).
 _urls_agentes = [u.strip() for u in os.getenv("URLS_AGENTES", "").split(",") if u.strip()]
-_urls_inversiones = [u.strip() for u in URL_INVERSIONES.split(",") if u.strip()]
 
 # Evitar duplicados si un agente ya está en alguna lista.
 URLS = []
-for _url in [URL_PASTELERO, URL_MUSICA, URL_INNOVACION] + _urls_agentes + _urls_inversiones:
+for _url in [URL_PASTELERO, URL_MUSICA, URL_EVENTOS] + _urls_agentes:
     if _url and _url not in URLS:
         URLS.append(_url)
 
@@ -46,7 +41,7 @@ def _cargar_agentes_integrados() -> list[dict]:
     modulos = [
         ("src.agente_pastelero.server", "src.agente_pastelero.graph", URL_PASTELERO),
         ("src.agente_musica.server", "src.agente_musica.graph", URL_MUSICA),
-        ("src.agente_innovacion.server", "src.agente_innovacion.graph", URL_INNOVACION),
+        ("src.agente_eventos.server", "src.agente_eventos.graph", URL_EVENTOS),
     ]
     import importlib
 
