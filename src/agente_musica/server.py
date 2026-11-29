@@ -1,4 +1,4 @@
-"""Servidor A2A del agente de música ochentera."""
+"""Servidor A2A del Agente Musical y DJ de Eventos."""
 
 from __future__ import annotations
 
@@ -17,28 +17,29 @@ URL_MUSICA = os.getenv("URL_MUSICA", "http://127.0.0.1:8003")
 
 tarjeta = crear_tarjeta(
     "Agente de música ochentera",
-    "Agente especializado en música de los años 80. Solo informa sobre "
-    "canciones, artistas, años, países y estilos; no reproduce letras ni "
-    "entrega descargas ni enlaces.",
+    "Especialista Musical y DJ de la Productora de Eventos: diseña playlists y sugiere "
+    "canciones de múltiples ritmos (bailables, románticas/baladas, recepción/jazz, rock, "
+    "pop, synth-pop, clásicos de los 80 y música latina) con filtro por idioma (solo inglés, "
+    "solo español o mixto) y búsqueda MCP en línea con respaldo local.",
     URL_MUSICA,
     [
         (
+            "repertorio_por_ritmo_e_idioma",
+            "Playlists por ritmo, momento del evento e idioma",
+            "Filtra canciones bailables, románticas, rock, recepción o años 80, en inglés o español.",
+            "canciones bailables solo en inglés y 2 temas de synth-pop de los 80",
+        ),
+        (
             "buscar_canciones_cantantes",
-            "Buscar canciones y cantantes",
-            "Busca canciones por título o artista en el catálogo ochentero.",
-            "canciones de Madonna",
+            "Buscar canciones y artistas",
+            "Busca canciones por título o artista en el catálogo verificado de eventos.",
+            "canciones de Madonna o Bruno Mars",
         ),
         (
-            "listas_por_categoria",
-            "Listas por categoría",
-            "Lista canciones por categoría (pop, rock, synth-pop, etc.).",
-            "5 temas de synth-pop",
-        ),
-        (
-            "sugerencias_segun_interes",
-            "Sugerencias según interés",
-            "Sugiere canciones según el interés del usuario.",
-            "quiero algo bailable",
+            "mcp_musica_internet",
+            "Búsqueda musical MCP en internet con resiliencia",
+            "Busca pistas en línea mediante MCP (iTunes -> Deezer -> MusicBrainz + repertorio local).",
+            "buscar música salsa o jazz de recepción por MCP",
         ),
     ],
 )
