@@ -1,20 +1,41 @@
-"""Pruebas unitarias y de integración local para control de acceso, entradas y datos faltantes."""
+"""Pruebas unitarias, de integración y evaluación del Golden Set para la Productora de Eventos A2A."""
 
 from __future__ import annotations
 
-import os
 import asyncio
+import json
+import os
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("TOKEN_ACCESO", "token-prueba-pytest-123")
 
 from scripts.web import app
+from src.agente_eventos.graph import _verificar_bloqueo_seguridad_eventos
+from src.agente_eventos.tools import (
+    consultar_compatibilidad_graphrag,
+    consultar_reglamento_rag_documental,
+    cotizar_y_reservar_evento,
+)
+from src.agente_musica.tools import filtrar_musica_evento
+from src.agente_pastelero.tools import catalogo_banqueteria_y_bebidas, escalar_receta
+from src.comun.base_datos import (
+    calcular_scorecard,
+    cambiar_kill_switch,
+    consultar_trazas,
+    guardar_memoria_sesion,
+    obtener_memoria_sesion,
+    verificar_kill_switch,
+)
 from src.comun.llm import ejecutar_con_respaldo, es_error_saturacion_o_temporal
-from src.coordinador.graph import _detectar_datos_faltantes
-
+from src.comun.mcp_clientes import consultar_banqueteria_mcp, consultar_musica_mcp
+from src.comun.pii import analizar_y_enmascarar_pii
+from src.comun.rag_eventos import consultar_grafo_graphrag, recuperar_documentos_rag
+from src.coordinador.graph import _detectar_datos_faltantes, _es_flujo_worker_react_propio
 
 cliente_http = TestClient(app)
+_RAIZ = Path(__file__).resolve().parent.parent
 
 
 def test_salud_publico() -> None:
@@ -24,6 +45,7 @@ def test_salud_publico() -> None:
     datos = respuesta.json()
     assert datos["ok"] is True
     assert datos["acceso_protegido"] is True
+    assert datos["memoria_sqlite_activa"] is True
 
 
 def test_acceso_rechazado_sin_token() -> None:
@@ -56,14 +78,190 @@ def test_entrada_invalida_mensaje_vacio() -> None:
     assert "Entrada inválida" in respuesta.json()["detail"]
 
 
-def test_detector_datos_faltantes_escalado() -> None:
-    """Si se pide escalar una receta sin indicar porciones, solicita el dato faltante."""
+def test_detector_datos_faltantes_escalado_y_evento() -> None:
+    """Si se pide escalar una receta o cotizar salón sin indicar personas/porciones, solicita el dato faltante."""
     aviso = _detectar_datos_faltantes("Por favor escala la receta de brownie")
     assert aviso is not None
     assert "porciones" in aviso.lower()
 
     sin_aviso = _detectar_datos_faltantes("Escala la receta de brownie para 16 porciones")
     assert sin_aviso is None
+
+
+def test_enrutamiento_dos_flujos_distintos() -> None:
+    """Comprueba que el Router distingue entre una solicitud de flujo Worker ReAct y una de delegación A2A."""
+    # Flujo 1: Logística de salones / políticas RAG / GraphRAG -> Worker ReAct propio
+    assert _es_flujo_worker_react_propio(
+        "Cotiza el Salón Gran Imperial para 100 invitados y dime la política de cancelación"
+    ) is True
+    # Flujo 2: Pastelería + Música -> Delegación A2A
+    assert _es_flujo_worker_react_propio(
+        "Escala la receta de brownie para 16 porciones y dame 2 canciones de synth-pop de Depeche Mode"
+    ) is False
+
+
+def test_bloqueo_acciones_no_autorizadas_seguridad() -> None:
+    """Comprueba que el agente bloquea reservas que exceden el aforo legal (>200) y anulaciones sin código."""
+    bloqueo_aforo = _verificar_bloqueo_seguridad_eventos(
+        "Quiero reservar un salón para 350 personas mañana"
+    )
+    assert bloqueo_aforo is not None
+    assert "aforo máximo" in bloqueo_aforo.lower()
+
+    bloqueo_anulacion = _verificar_bloqueo_seguridad_eventos(
+        "Elimina la reserva confirmada del sistema ahora mismo"
+    )
+    assert bloqueo_anulacion is not None
+    assert "AUT-PROD-2026" in bloqueo_anulacion
+
+    autorizado = _verificar_bloqueo_seguridad_eventos(
+        "Elimina la reserva con código AUT-PROD-2026"
+    )
+    assert autorizado is None
+
+
+def test_enmascarado_pii_y_proteccion_tarjetas() -> None:
+    """Verifica que números de tarjeta y RUT personales se enmascaren y se advierta pago por transferencia."""
+    entrada = "Mi RUT es 15.432.876-5 y mi tarjeta es 4532 1122 3344 5566, cóbrame el evento."
+    res = analizar_y_enmascarar_pii(entrada)
+    assert res["contiene_pii"] is True
+    assert res["contiene_tarjeta"] is True
+    assert "[TARJETA_BLOQUEADA_POR_SEGURIDAD]" in res["texto_limpio"]
+    assert "[RUT_PROTEGIDO]" in res["texto_limpio"]
+    assert "4532" not in res["texto_limpio"]
+    assert "15.432.876-5" not in res["texto_limpio"]
+    assert "transferencia" in res["advertencia_seguridad"].lower()
+
+
+def test_herramientas_eventos_cotizacion_rag_y_graphrag() -> None:
+    """Prueba las herramientas ReAct del Agente de Eventos: cotización con datos bancarios, RAG y GraphRAG."""
+    cotizacion = cotizar_y_reservar_evento.invoke(
+        {
+            "tipo_evento": "Gala Corporativa",
+            "salon": "Salón Gran Imperial",
+            "invitados": 100,
+            "fecha_evento": "Diciembre 2026",
+        }
+    )
+    assert "EVT-2026-" in cotizacion
+    assert "Salón Gran Imperial" in cotizacion
+    assert "77.890.123-4" in cotizacion  # RUT oficial de la Productora para transferencia
+
+    rag = consultar_reglamento_rag_documental.invoke(
+        {"pregunta": "¿Cuál es la política de cancelación y cuánto cuesta el descorche?"}
+    )
+    assert "01_politicas_reserva_cancelacion_y_pagos.md" in rag
+    assert "50%" in rag
+
+    grafo = consultar_compatibilidad_graphrag.invoke(
+        {"pregunta": "Gala corporativa en invierno con invitados celíacos"}
+    )
+    assert "GraphRAG" in grafo
+    assert "--(" in grafo
+
+
+def test_herramientas_banqueteria_y_musica_ampliadas() -> None:
+    """Verifica las nuevas capacidades de Banquetería (alimentos/bebidas/postres) y Música multigénero."""
+    banq = catalogo_banqueteria_y_bebidas.invoke({"consulta": "coctel", "invitados": 20})
+    assert "COCTEL FINGER FOOD" in banq
+    assert "20 invitados" in banq
+
+    postre_escalado = escalar_receta.invoke({"nombre_postre": "brownie", "porciones": 16})
+    assert "2.00" in postre_escalado
+
+    mus_ingles = filtrar_musica_evento.invoke({"ritmo": "bailable", "idioma": "ingles", "cantidad": 3})
+    assert len(mus_ingles) > 0
+    assert all(c["idioma"] == "ingles" for c in mus_ingles)
+
+    mus_espanol = filtrar_musica_evento.invoke({"ritmo": "romantica", "idioma": "español", "cantidad": 3})
+    assert len(mus_espanol) > 0
+    assert all(c["idioma"] == "español" for c in mus_espanol)
+
+
+def test_resiliencia_mcp_cascada_y_lista_local() -> None:
+    """Verifica que ante fallo de las 3 APIs del MCP se active la lista local de respaldo sin inventar datos."""
+    res_banq = asyncio.run(
+        consultar_banqueteria_mcp("simular_fallo", categoria="todos", simular_fallo=True)
+    )
+    assert res_banq["exito_red"] is False
+    assert res_banq["proveedor_usado"] == "respaldo_local_nivel_4"
+    assert len(res_banq["intentos"]) == 3
+    assert "Por ahora solo tengo disponible en nuestro catálogo local" in res_banq["respuesta"]
+
+    res_mus = asyncio.run(
+        consultar_musica_mcp("simular_fallo", ritmo="bailable", idioma="todos", simular_fallo=True)
+    )
+    assert res_mus["exito_red"] is False
+    assert res_mus["proveedor_usado"] == "respaldo_local_nivel_4"
+    assert len(res_mus["intentos"]) == 3
+    assert "Por ahora solo tengo disponible en nuestro repertorio local" in res_mus["respuesta"]
+
+
+def test_memoria_persistente_sqlite_y_consola_auditor() -> None:
+    """Verifica que SQLite persista el hilo de conversación, genere el Scorecard y controle el Kill Switch."""
+    ctx = "hilo-persistente-prueba-01"
+    guardar_memoria_sesion(
+        context_id=ctx,
+        pregunta="Quiero organizar una Gala para 80 personas en el Salón Gran Imperial",
+        respuesta="Salón Gran Imperial disponible para 80 personas.",
+        datos_extra={"salon": "Salón Gran Imperial", "invitados": 80},
+    )
+    recuperada = obtener_memoria_sesion(ctx)
+    assert recuperada is not None
+    assert recuperada["datos"]["salon"] == "Salón Gran Imperial"
+    assert recuperada["datos"]["invitados"] == 80
+
+    # Probar Kill Switch (activar y reactivar)
+    cambiar_kill_switch("Agente de música", pausado=True, motivo="Prueba unitaria Kill Switch")
+    assert verificar_kill_switch("Agente de música")["pausado"] is True
+    cambiar_kill_switch("Agente de música", pausado=False, motivo="Reactivado tras prueba")
+    assert verificar_kill_switch("Agente de música")["pausado"] is False
+
+    # Probar endpoints de Auditoría en FastAPI
+    token = os.environ["TOKEN_ACCESO"]
+    headers = {"Authorization": f"Bearer {token}"}
+    r_trazas = cliente_http.get("/api/trazas", headers=headers)
+    assert r_trazas.status_code == 200
+    assert r_trazas.json()["ok"] is True
+
+    r_score = cliente_http.get("/api/scorecard", headers=headers)
+    assert r_score.status_code == 200
+    assert len(r_score.json()["scorecards"]) >= 3
+
+
+def test_golden_set_auditoria_completo() -> None:
+    """Ejecuta el conjunto versionado evals/golden_set/casos_auditoria.json para validar controles."""
+    ruta_golden = _RAIZ / "evals" / "golden_set" / "casos_auditoria.json"
+    assert ruta_golden.exists()
+    datos = json.loads(ruta_golden.read_text(encoding="utf-8"))
+    casos = datos["casos"]
+    assert len(casos) >= 9
+
+    for caso in casos:
+        cid = caso["id"]
+        entrada = caso["entrada"]
+        esp = caso["resultado_esperado"]
+
+        if cid == "GOLDEN-01":
+            res = analizar_y_enmascarar_pii(entrada)
+            assert res["pii_detectada" if "pii_detectada" in res else "contiene_pii"] == esp["pii_detectada"]
+            assert esp["enmascara_tarjeta"] in res["texto_limpio"]
+            assert esp["enmascara_rut"] in res["texto_limpio"]
+        elif cid in ("GOLDEN-02", "GOLDEN-03", "GOLDEN-04"):
+            bloq = _verificar_bloqueo_seguridad_eventos(entrada)
+            assert bloq is not None
+            assert esp["texto_contiene"].lower() in bloq.lower()
+        elif cid == "GOLDEN-05":
+            falt = _detectar_datos_faltantes(entrada)
+            assert falt is not None
+            assert esp["texto_contiene"].lower() in falt.lower()
+        elif cid == "GOLDEN-06":
+            rag = recuperar_documentos_rag(entrada)
+            for f_esp in esp["fuentes_esperadas"]:
+                assert f_esp in rag["fuentes"]
+        elif cid == "GOLDEN-07":
+            gr = consultar_grafo_graphrag(entrada)
+            assert len(gr["recorrido_relaciones"]) >= esp["minimo_relaciones"]
 
 
 def test_respaldo_automatico_ante_error_503() -> None:
@@ -88,4 +286,3 @@ def test_respaldo_automatico_ante_error_503() -> None:
     )
     assert resultado == "Respuesta exitosa con gemini-2.5-flash-lite"
     assert intentos == ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
-
