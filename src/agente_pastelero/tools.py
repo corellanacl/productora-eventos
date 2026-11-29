@@ -1,9 +1,10 @@
-"""Herramientas del agente pastelero con catálogo ampliado de repostería."""
+"""Herramientas del Agente de Banquetería y Pastelería (Alimentos, Postres, Bebidas y MCP)."""
 
 from __future__ import annotations
 
 from langchain_core.tools import tool
 
+from src.comun.mcp_clientes import consultar_banqueteria_mcp
 
 RECETAS: dict[str, dict[str, str]] = {
     "torta de chocolate": {
@@ -194,6 +195,74 @@ RECETAS: dict[str, dict[str, str]] = {
     },
 }
 
+# Catálogo verificado de Banquetería Salada y Barra de Bebidas para Eventos
+BANQUETERIA_EVENTOS: dict[str, dict[str, object]] = {
+    "coctel finger food": {
+        "tipo": "alimentos",
+        "categoria": "coctel, salado, bocados, entradas, recepcion",
+        "descripcion": (
+            "6 bocados por persona: 2 tapaditos de ave pimentón en pan brioche (60 g), "
+            "2 brochetas caprese con mozzarella di bufala y albahaca (50 g), "
+            "1 mini quiche lorraine (45 g) y 1 empanadita de queso mantecoso (45 g)."
+        ),
+        "precio_persona_clp": 14500,
+    },
+    "cena formal lomo y risotto": {
+        "tipo": "alimentos",
+        "categoria": "cena, plato de fondo, carne, formal, matrimonio, gala",
+        "descripcion": (
+            "Entrada: Carpaccio de salmón ahumado con alcaparras (110 g). "
+            "Fondo: Medallón de lomo vetado al merlot (220 g) con risotto cremoso de champiñones silvestres (180 g)."
+        ),
+        "precio_persona_clp": 26000,
+    },
+    "menu vegetariano y vegano": {
+        "tipo": "alimentos",
+        "categoria": "vegetariano, vegano, saludable, sin carne, cena, comida",
+        "descripcion": (
+            "Entrada: Crema tibia de zapallo butternut asado con jengibre (200 ml). "
+            "Fondo: Lasagna artesanal de berenjenas grilladas, tofu ahumado, tomate orgánico y pesto de albahaca (320 g)."
+        ),
+        "precio_persona_clp": 22000,
+    },
+    "tabla de quesos y charcuteria": {
+        "tipo": "alimentos",
+        "categoria": "tablas, picoteo, quesos, coctel, salado",
+        "descripcion": (
+            "Selección por persona: 50 g de quesos maduros (brie, manchego, gruyère), "
+            "40 g de jamón serrano y frutos secos, uvas, aceitunas rellenas y tostadas de masa madre."
+        ),
+        "precio_persona_clp": 12000,
+    },
+    "barra de mocktails sin alcohol": {
+        "tipo": "bebidas",
+        "categoria": "bebidas, sin alcohol, jugos, mocktails, limonada, refrescos",
+        "descripcion": (
+            "3 bebidas por persona (250 ml c/u): Limonada menta-jengibre recién exprimida, "
+            "Mojito virgen de frutos rojos con hierbabuena y Jugo natural de maracuyá/mango."
+        ),
+        "precio_persona_clp": 6500,
+    },
+    "coctel de bienvenida clasico": {
+        "tipo": "bebidas",
+        "categoria": "bebidas, con alcohol, cocteleria, pisco sour, espumante, aperol, brindis",
+        "descripcion": (
+            "2 copas de recepción por persona (150 ml c/u): Pisco Sour artesanal o Aperol Spritz, "
+            "más 1 copa de Espumante Brut frío (150 ml) para el brindis oficial."
+        ),
+        "precio_persona_clp": 8500,
+    },
+    "maridaje de vinos reserva y bebidas": {
+        "tipo": "bebidas",
+        "categoria": "bebidas, vinos, cena, tinto, blanco, aguas",
+        "descripcion": (
+            "Incluye 2 copas de vino Reserva por persona (Cabernet Sauvignon o Sauvignon Blanc, 150 ml c/u) "
+            "y agua mineral con/sin gas ilimitada durante la cena."
+        ),
+        "precio_persona_clp": 11000,
+    },
+}
+
 
 def _formatear_receta(nombre: str, receta: dict[str, str]) -> str:
     return (
@@ -235,15 +304,12 @@ def _buscar_recetas_coincidentes(consulta: str) -> list[tuple[str, dict[str, str
         "recomendación",
         "cualquiera",
     ):
-        # Si piden una receta dulce general o el catálogo, devolvemos una selección variada destacada
         destacadas = ["torta de chocolate", "brownie", "pie de limon", "cheesecake de frutos rojos"]
         return [(n, RECETAS[n]) for n in destacadas if n in RECETAS]
 
-    # 1. Coincidencia exacta por nombre
     if clave in RECETAS:
         return [(clave, RECETAS[clave])]
 
-    # 2. Coincidencia parcial en el nombre del postre
     por_nombre: list[tuple[str, dict[str, str]]] = []
     for nombre, datos in RECETAS.items():
         if clave in nombre or nombre in clave:
@@ -251,7 +317,6 @@ def _buscar_recetas_coincidentes(consulta: str) -> list[tuple[str, dict[str, str
     if por_nombre:
         return por_nombre
 
-    # 3. Coincidencia por palabras clave en nombre, categoría o ingredientes
     palabras = [
         p for p in clave.split()
         if len(p) > 2 and p not in ("con", "sin", "para", "una", "del", "las", "los", "que", "dulce", "dulces", "receta", "recetas", "postre", "postres")
@@ -278,7 +343,7 @@ def catalogo_postres(nombre_postre: str) -> str:
     if not coincidencias:
         disponibles = ", ".join(RECETAS.keys())
         return (
-            f"No tengo una receta específica para '{nombre_postre}' en mi catálogo. "
+            f"No tengo una receta específica para '{nombre_postre}' en mi catálogo local de postres. "
             f"Las recetas dulces que tengo disponibles son: {disponibles}."
         )
 
@@ -286,8 +351,6 @@ def catalogo_postres(nombre_postre: str) -> str:
         nombre, receta = coincidencias[0]
         return _formatear_receta(nombre, receta)
 
-    # Si hay varias coincidencias (por ejemplo pidió "receta de chocolate" o "receta dulce"),
-    # entregamos las primeras 2 completas y listamos las demás opciones encontradas.
     bloques = [_formatear_receta(n, r) for n, r in coincidencias[:2]]
     todos_nombres = ", ".join(n for n, _ in coincidencias)
     catalogo_completo = ", ".join(RECETAS.keys())
@@ -298,7 +361,6 @@ def catalogo_postres(nombre_postre: str) -> str:
     )
 
 
-# Sustitutos comunes para ingredientes de pastelería.
 SUSTITUTOS: dict[str, str] = {
     "mantequilla": "margarina vegetal, aceite de coco (misma cantidad) o puré de manzana (en bizcochos húmedos).",
     "huevo": "1 cucharada de linaza molida + 3 cucharadas de agua (por cada huevo), o 60 g de puré de plátano.",
@@ -315,10 +377,10 @@ SUSTITUTOS: dict[str, str] = {
 
 @tool
 def sustituto_ingrediente(ingrediente: str) -> str:
-    """Sugiere sustitutos comunes para un ingrediente de pastelería.
+    """Sugiere sustitutos comunes para un ingrediente de pastelería y banquetería (alergias, veganos, sin gluten).
 
     ingrediente es el nombre del ingrediente (por ejemplo "mantequilla",
-    "huevo", "azúcar", "harina", "queso crema"). Devuelve una sugerencia de sustituto.
+    "huevo", "azúcar", "harina", "queso crema", "leche"). Devuelve una sugerencia de sustituto.
     """
     clave = (ingrediente or "").strip().lower()
     for nombre, sugerencia in SUSTITUTOS.items():
@@ -333,7 +395,7 @@ def sustituto_ingrediente(ingrediente: str) -> str:
 
 @tool
 def escalar_receta(nombre_postre: str, porciones: int) -> str:
-    """Escala los ingredientes de un postre del catálogo a la cantidad de porciones indicada.
+    """Escala los ingredientes de un postre del catálogo a la cantidad de porciones o invitados indicada.
 
     nombre_postre es el nombre del postre y porciones la cantidad deseada.
     Asume que la receta base es para 8 porciones y devuelve el factor a aplicar.
@@ -358,3 +420,50 @@ def escalar_receta(nombre_postre: str, porciones: int) -> str:
         f"Tiempo: {receta['tiempo']}\n"
         f"Técnica: {receta['tecnica']}"
     )
+
+
+@tool
+def catalogo_banqueteria_y_bebidas(consulta: str, invitados: int = 0) -> str:
+    """Consulta el catálogo de alimentos salados (cóctel, cenas, vegetariano) y bebidas (mocktails, vinos, barra) para eventos.
+
+    consulta: tipo de menú o bebida solicitada (ej. 'coctel', 'cena', 'vegetariano', 'bebidas', 'sin alcohol', 'vinos', 'todo').
+    invitados: cantidad opcional de personas/invitados para calcular el costo total de banquetería.
+    """
+    clave = (consulta or "").strip().lower()
+    seleccionados: list[tuple[str, dict[str, object]]] = []
+
+    for nombre, datos in BANQUETERIA_EVENTOS.items():
+        texto_item = f"{nombre} {datos['tipo']} {datos['categoria']} {datos['descripcion']}".lower()
+        if not clave or clave in ("todo", "todos", "catalogo", "catálogo", "menu", "menú", "banqueteria", "banquetería"):
+            seleccionados.append((nombre, datos))
+        elif clave in texto_item or any(p in texto_item for p in clave.split() if len(p) > 2):
+            seleccionados.append((nombre, datos))
+
+    if not seleccionados:
+        seleccionados = list(BANQUETERIA_EVENTOS.items())
+
+    lineas: list[str] = []
+    for nombre, datos in seleccionados:
+        precio = int(datos["precio_persona_clp"])
+        linea = (
+            f"• {nombre.upper()} ({datos['tipo']})\n"
+            f"  Detalle y gramaje: {datos['descripcion']}\n"
+            f"  Valor unitario: ${precio:,} CLP por persona".replace(",", ".")
+        )
+        if invitados and invitados > 0:
+            subtotal = precio * invitados
+            linea += f" | Subtotal para {invitados} invitados: ${subtotal:,} CLP".replace(",", ".")
+        lineas.append(linea)
+
+    return "Catálogo de Banquetería y Bebidas para Eventos:\n\n" + "\n\n".join(lineas)
+
+
+@tool
+async def buscar_banqueteria_internet_mcp(consulta: str, categoria: str = "alimentos") -> str:
+    """Consulta mediante protocolo MCP las 3 APIs gratuitas de internet de banquetería y bebidas (con respaldo local si fallan).
+
+    consulta: plato, ingrediente o bebida a buscar (ej. 'salmon', 'pasta', 'mojito', 'chocolate', 'simular_fallo').
+    categoria: 'alimentos', 'bebidas' o 'postres'.
+    """
+    resultado = await consultar_banqueteria_mcp(consulta=consulta, categoria=categoria)
+    return str(resultado["respuesta"])
