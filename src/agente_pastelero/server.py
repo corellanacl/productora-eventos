@@ -16,12 +16,11 @@ load_dotenv(override=True)
 URL_PASTELERO = os.getenv("URL_PASTELERO", "http://127.0.0.1:8002")
 
 tarjeta = crear_tarjeta(
-    "Agente pastelero",
-    "Soy Gloria, chef ejecutiva de Banquetería, Pastelería y Bebidas para eventos: "
-    "respondo sobre recetas dulces, escalado exacto de porciones, sustitutos alimentarios "
-    "(sin gluten, vegano, sin lactosa), menús salados de banquetería (cóctel finger food, "
-    "cenas formales, tablas) y barra de bebidas (mocktails sin alcohol, cócteles y vinos) "
-    "con búsqueda MCP en línea y respaldo local.",
+    "Agente banquetero",
+    "Soy agente banquetero de la Productora de Eventos: respondo sobre recetas dulces, "
+    "escalado exacto de porciones, sustitutos alimentarios (sin gluten, vegano, sin lactosa), "
+    "menús salados de banquetería (cóctel finger food, cenas formales, tablas) y barra de "
+    "bebidas (mocktails sin alcohol, cócteles y vinos) con búsqueda MCP en línea y respaldo local.",
     URL_PASTELERO,
     [
         (

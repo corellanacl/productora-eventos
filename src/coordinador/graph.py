@@ -7,8 +7,8 @@ Cumple con la Base Obligatoria y Ampliaciones de la Pauta Final Curso 2:
      (`consultar_salones_y_aforos`, `cotizar_y_reservar_evento`, `consultar_reglamento_rag_documental`,
      `consultar_compatibilidad_graphrag`, `consultar_reservas_guardadas_sqlite`), recibe el resultado y
      evalúa la condición de parada explícita (`sin más tool_calls` o `iteraciones >= MAX_ITERACIONES_REACT`).
-2. Delegación mediante A2A: en el flujo `agente_remoto`, encarga tareas a `Agente pastelero` (Banquetería/Postres/Bebidas),
-   `Agente de música ochentera` (DJ/Música multigénero) y/o `Agente de Eventos`, mostrando el encargo, la respuesta y su integración.
+2. Delegación mediante A2A: en el flujo `agente_remoto`, encarga tareas a `Agente banquetero` (Banquetería/Postres/Bebidas),
+   `Agente de música` (DJ/Música multigénero) y/o `Agente de Eventos`, mostrando el encargo, la respuesta y su integración.
 3. Seguridad: bloqueo de acciones no autorizadas (aforo > 200, anular reservas sin código AUT-PROD-2026, prompt injection),
    enmascarado de PII y Kill Switch.
 4. Memoria persistente y Trazas de Auditoría en SQLite.
@@ -362,8 +362,8 @@ async def supervisor(state: Estado) -> dict:
             Field(
                 description=(
                     "Usa 'worker_react' si la consulta es solo sobre salones, presupuestos, reglamentos RAG o compatibilidad GraphRAG. "
-                    "Usa 'delegacion_a2a' si requiere consultar por A2A al Agente pastelero (banquetería/postres/bebidas), "
-                    "Agente de música ochentera (música/playlists) o combinar varios especialistas. "
+                    "Usa 'delegacion_a2a' si requiere consultar por A2A al Agente banquetero (banquetería/postres/bebidas), "
+                    "Agente de música (música/playlists) o combinar varios especialistas. "
                     "Usa 'fuera_de_alcance' si el tema es ajeno a eventos, gastronomía o música (ej. clima, fútbol, programación)."
                 )
             ),
@@ -407,9 +407,9 @@ async def supervisor(state: Estado) -> dict:
         "1. Si la consulta trata exclusivamente de logística de salones, aforo legal, cotización de salón/guardias/garzones, "
         "contratos/políticas de cancelación/descorche (RAG) o grafo de compatibilidad (GraphRAG), elige flujo='worker_react'.\n"
         "2. Si la consulta requiere recetas dulces, escalado de porciones, sustitutos, menús de banquetería salada o barra de bebidas, "
-        "delega por A2A a 'Agente pastelero'.\n"
+        "delega por A2A a 'Agente banquetero'.\n"
         "3. Si la consulta requiere canciones, artistas o playlists para eventos (bailables, románticas, rock, pop, recepción/jazz, "
-        "años 80, solo inglés o español), delega por A2A a 'Agente de música ochentera'.\n"
+        "años 80, solo inglés o español), delega por A2A a 'Agente de música'.\n"
         "4. Si la consulta combina varios temas (por ejemplo: salón/evento + banquetería/postres + música), incluye TODOS los agentes "
         "correspondientes en la lista 'agentes' con su subconsulta específica sin alterar números, porciones ni condiciones.\n"
         "5. Si la consulta no tiene relación con producción de eventos, banquetería/pastelería ni música (ej. clima en Tokio, política, "

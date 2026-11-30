@@ -42,8 +42,8 @@ El **Agente Principal (`Coordinador`)** cumple simultáneamente los roles de **R
 
 2. **Flujo 2 — Delegación mediante Protocolo A2A (`agente_remoto`):**
    - Cuando la solicitud requiere gastronomía o música, el Agente Principal delega mediante protocolo **A2A (`a2a-sdk`)** a los especialistas:
-     - **`Agente pastelero` (Banquetería, Pastelería y Bebidas — Puerto `8002`):** Escala recetas dulces (base 8 porciones), sugiere sustitutos para alérgicos, cotiza menús de cóctel/cenas y barra de bebidas (con/sin alcohol) y consulta el **MCP de Banquetería en internet**.
-     - **`Agente de música ochentera` (Musical y DJ Multigénero — Puerto `8003`):** Sugiere playlists por ritmo (*bailable, romántica/baladas, recepción/jazz, rock, pop, synth-pop, años 80*) e idioma (*solo inglés, solo español o mixto*) y consulta el **MCP de Música en internet**.
+     - **`Agente banquetero` (Banquetería, Pastelería y Bebidas — Puerto `8002`):** Escala recetas dulces (base 8 porciones), sugiere sustitutos para alérgicos, cotiza menús de cóctel/cenas y barra de bebidas (con/sin alcohol) y consulta el **MCP de Banquetería en internet**.
+     - **`Agente de música` (Musical y DJ Multigénero — Puerto `8003`):** Sugiere playlists por ritmo (*bailable, romántica/baladas, recepción/jazz, rock, pop, synth-pop, años 80*) e idioma (*solo inglés, solo español o mixto*) y consulta el **MCP de Música en internet**.
      - **`Agente de Eventos` (Puerto `8004`):** Especialista A2A dedicado a logística, RAG y GraphRAG cuando se invoca de forma distribuida.
    - La respuesta muestra explícitamente el **encargo A2A enviado**, la **respuesta del especialista** y la **conclusión integrada del Coordinador** conservando intactos gramos, temperaturas (`175 °C`), factores de escalado (`2.00`), años y montos en CLP.
 

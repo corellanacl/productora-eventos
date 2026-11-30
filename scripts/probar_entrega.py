@@ -157,7 +157,7 @@ async def probar_recorrido() -> int:
             numero="3 (Base - Enrutamiento Recorrido 2 + Delegación A2A 0,5 pts)",
             titulo="Flujo 2: Agente Principal delega tareas por protocolo A2A a Banquetería/Pastelería y Música e integra resultados",
             solicitud=req_a2a,
-            esperado="El Router selecciona 'agente_remoto', envía encargos por A2A a 'Agente pastelero' y 'Agente de música ochentera' y conserva factor 2.00, gramos, 175 °C y canciones.",
+            esperado="El Router selecciona 'agente_remoto', envía encargos por A2A a 'Agente banquetero' y 'Agente de música' y conserva factor 2.00, gramos, 175 °C y canciones.",
             obtenido=(
                 f"flujo={d_a2a.get('flujo_ejecutado')} | especialistas_a2a={d_a2a.get('agentes_participantes')} | "
                 f"respuesta={texto_r2[:360]}..."

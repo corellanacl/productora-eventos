@@ -95,14 +95,14 @@ async def responder(texto: str, context_id: str = "cli") -> str:
     inicio = time.perf_counter()
 
     # 1. Verificar Kill Switch del Agente Auditor antes de actuar
-    estado_ks = verificar_kill_switch("Agente pastelero")
+    estado_ks = verificar_kill_switch("Agente banquetero")
     if estado_ks.get("pausado"):
         msg_pausa = (
             f"⛔ [Kill Switch Activo] El Agente de Banquetería y Pastelería está pausado "
             f"preventivamente por el Agente Auditor. Motivo: {estado_ks.get('motivo')}."
         )
         registrar_traza(
-            agente="Agente pastelero",
+            agente="Agente banquetero",
             flujo="kill_switch_bloqueado",
             prompt_entrada=texto,
             respuesta_salida=msg_pausa,
@@ -128,7 +128,7 @@ async def responder(texto: str, context_id: str = "cli") -> str:
             respuesta_final = f"{analisis_pii['advertencia_seguridad']}\n\n{respuesta_final}"
         latencia = int((time.perf_counter() - inicio) * 1000)
         registrar_traza(
-            agente="Agente pastelero",
+            agente="Agente banquetero",
             flujo="react_banqueteria_mcp_respaldo",
             prompt_entrada=texto_seguro,
             respuesta_salida=respuesta_final,
@@ -186,7 +186,7 @@ async def responder(texto: str, context_id: str = "cli") -> str:
 
     latencia = int((time.perf_counter() - inicio) * 1000)
     registrar_traza(
-        agente="Agente pastelero",
+        agente="Agente banquetero",
         flujo="react_banqueteria",
         prompt_entrada=texto_seguro,
         respuesta_salida=respuesta_texto,

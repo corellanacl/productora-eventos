@@ -1,1 +1,1 @@
-"""Paquete del agente de música ochentera."""
+"""Paquete del agente de música."""

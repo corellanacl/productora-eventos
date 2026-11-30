@@ -179,7 +179,7 @@ class PeticionVoz(BaseModel):
 
 
 class PeticionKillSwitch(BaseModel):
-    agente: str = Field(..., description="Nombre del agente ('Coordinador', 'Agente de Eventos', 'Agente pastelero', 'Agente de música').")
+    agente: str = Field(..., description="Nombre del agente ('Coordinador', 'Agente de Eventos', 'Agente banquetero', 'Agente de música').")
     pausado: bool = Field(..., description="True para pausar al agente (activar Kill Switch), False para reactivarlo.")
     motivo: str = Field(default="Acción ejecutada desde Consola de Auditoría", description="Motivo de la activación/desactivación.")
 
@@ -816,7 +816,7 @@ HTML_PAGINA = r"""<!DOCTYPE html>
 
   const hoy = new Date().toISOString().slice(0, 10);
   const esNube = window.location.hostname.includes('azurewebsites.net');
-  badgeFecha.textContent = (esNube ? 'ENTORNO: AZURE | ' : 'ENTORNO: LOCAL | ') + hoy;
+  badgeFecha.textContent = hoy;
 
   function mostrarLoading(textoInicial = 'Procesando en el Agente Principal y especialistas A2A...') {
     const div = document.createElement('div');

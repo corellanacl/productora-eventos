@@ -16,7 +16,7 @@ load_dotenv(override=True)
 URL_MUSICA = os.getenv("URL_MUSICA", "http://127.0.0.1:8003")
 
 tarjeta = crear_tarjeta(
-    "Agente de música ochentera",
+    "Agente de música",
     "Especialista Musical y DJ de la Productora de Eventos: diseña playlists y sugiere "
     "canciones de múltiples ritmos (bailables, románticas/baladas, recepción/jazz, rock, "
     "pop, synth-pop, clásicos de los 80 y música latina) con filtro por idioma (solo inglés, "

@@ -135,7 +135,7 @@ def inicializar_bd() -> None:
         agentes_base = [
             "Coordinador",
             "Agente de Eventos",
-            "Agente pastelero",
+            "Agente banquetero",
             "Agente de música",
         ]
         ahora = _hora_iso()
@@ -524,7 +524,7 @@ def calcular_scorecard(agente: str | None = None) -> list[dict[str, Any]]:
     agentes_objetivo = [
         "Coordinador",
         "Agente de Eventos",
-        "Agente pastelero",
+        "Agente banquetero",
         "Agente de música",
     ]
     if agente and agente.strip().lower() not in ("todos", "all", "*"):

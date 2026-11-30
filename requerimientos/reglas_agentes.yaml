@@ -72,7 +72,7 @@ agentes:
     ambito_prohibido:
       - "Recibir pagos con tarjeta por chat o autorizar aforos ilegales"
 
-  - nombre: "Agente pastelero"
+  - nombre: "Agente banquetero"
     alias: "Agente de Banquetería y Pastelería"
     rol: "Especialista en alimentos/cóctel, postres/tortas, bebidas, escalado de porciones, sustitutos y MCP gastronómico"
     puerto_a2a: 8002
