@@ -836,8 +836,12 @@ async def sin_agente(state: Estado) -> dict:
     else:
         lista = ", ".join(nombres)
         mensaje = (
-            f"Fuera de alcance: No tengo un agente especialista para esa consulta en la Productora de Eventos. "
-            f"Agentes disponibles: {lista}."
+            f"Fuera de alcance: No puedo realizar ni responder esa solicitud porque no está permitida o "
+            f"está fuera del ámbito de la Productora de Eventos (soy un asistente de inteligencia artificial "
+            f"y no tengo autorización ni un agente especialista para ello). "
+            f"Agentes disponibles para eventos corporativos y sociales: {lista}. "
+            f"Si requieres asistencia especial o verificación formal, contáctanos con un ejecutivo humano "
+            f"al teléfono de atención 600 360 0000 o en contacto@productoraeventos.cl."
         )
     return {"messages": [AIMessage(content=mensaje)]}
 

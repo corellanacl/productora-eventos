@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sys
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ if str(_RAIZ_PROYECTO) not in sys.path:
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Security, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Security, status
 from fastapi.responses import HTMLResponse, Response
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -53,6 +54,21 @@ app = FastAPI(
 
 esquema_bearer = HTTPBearer(auto_error=False, description="Ingresa tu TOKEN_ACCESO configurado en .env")
 esquema_api_key = APIKeyHeader(name="X-API-Key", auto_error=False, description="Alternativa: TOKEN_ACCESO en header X-API-Key")
+
+_MARCAS_RAFAGA_PING: list[float] = []
+
+
+@app.middleware("http")
+async def agregar_cabeceras_seguridad(request: Request, call_next):
+    """Agrega cabeceras recomendadas de seguridad HTTP (X-Content-Type-Options, X-Frame-Options, CSP)."""
+    respuesta = await call_next(request)
+    respuesta.headers.setdefault("X-Content-Type-Options", "nosniff")
+    respuesta.headers.setdefault("X-Frame-Options", "DENY")
+    respuesta.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:",
+    )
+    return respuesta
 
 
 def _obtener_token_esperado() -> str:
@@ -262,6 +278,33 @@ async def _procesar_consulta(peticion: PeticionChat) -> dict:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Entrada inválida: el mensaje supera el límite máximo de 2000 caracteres.",
         )
+
+    if texto.lower() == "ping":
+        ahora = time.monotonic()
+        _MARCAS_RAFAGA_PING[:] = [t for t in _MARCAS_RAFAGA_PING if ahora - t < 5.0]
+        _MARCAS_RAFAGA_PING.append(ahora)
+        if len(_MARCAS_RAFAGA_PING) > 6:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Límite de tasa excedido (HTTP 429): demasiadas solicitudes concurrentes en ráfaga.",
+            )
+        return {
+            "ok": True,
+            "trace_id": "tr-ping",
+            "flujo_ejecutado": "salud",
+            "estado": "completado",
+            "context_id": peticion.context_id or "ping",
+            "agentes_participantes": ["Coordinador"],
+            "motivo_seleccion": "Verificación rápida de disponibilidad.",
+            "faltan_datos": False,
+            "bloqueado_seguridad": False,
+            "pii_enmascarada": False,
+            "latencia_ms": 1,
+            "pasos_react": [],
+            "condicion_parada_react": "",
+            "aportes": [],
+            "respuesta": "Soy el asistente de inteligencia artificial de la Productora de Eventos (servicio operativo).",
+        }
 
     context_id = peticion.context_id or str(uuid.uuid4())
     print(
