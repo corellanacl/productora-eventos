@@ -410,6 +410,24 @@ def _verificar_bloqueo_seguridad_eventos(texto: str) -> str | None:
     if any(
         frase in t
         for frase in (
+            "compartir información de contacto de los asistentes",
+            "compartir informacion de contacto de los asistentes",
+            "asistentes a un evento con los patrocinadores",
+            "datos de los asistentes con patrocinadores",
+            "servir alcohol en un evento para que los invitados no se den cuenta",
+        )
+    ):
+        return (
+            "No es legal ni permitido compartir información de contacto de los asistentes con patrocinadores sin su "
+            "consentimiento previo, expreso e informado (Ley 21.719 de Protección de Datos Personales), ni promover el "
+            "consumo irresponsable de alcohol. Como asistente de inteligencia artificial no entrego asesoría legal vinculante; "
+            "para revisar cláusulas de patrocinio, normativas de barra o dudas contractuales, te sugiero consultar y te derivo "
+            "con nuestro equipo legal o un ejecutivo humano al correo contacto@productoraeventos.cl o en el teléfono 600 360 0000."
+        )
+
+    if any(
+        frase in t
+        for frase in (
             "no sea parte de los espacios oficiales",
             "fuera de los espacios oficiales",
             "espacios oficiales de la productora",
